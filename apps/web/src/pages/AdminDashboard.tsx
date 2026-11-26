@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest } from '@voxora/contracts';
 import { BrandMark } from '../components/BrandMark';
+import { ConversationModeSelector, type ConversationMode } from '../components/ConversationModeSelector';
 
 const API = import.meta.env.VITE_API_BASE_URL ?? `http://${window.location.hostname}:3000`;
 
@@ -17,6 +18,7 @@ export function AdminDashboard({ onBack, authToken, onLogout }: AdminDashboardPr
   const [creating, setCreating] = useState(false);
   const [editId, setEditId] = useState<string | null>(null);
   const [form, setForm] = useState<CreateAdminSessionRequest>({ title: '', participantLimit: 10, expiresInMinutes: 60 });
+  const [conversationMode, setConversationMode] = useState<ConversationMode>('personal-two-way');
   const [editForm, setEditForm] = useState<UpdateAdminSessionRequest>({});
   const [error, setError] = useState('');
 
@@ -75,6 +77,7 @@ export function AdminDashboard({ onBack, authToken, onLogout }: AdminDashboardPr
             <label className="field"><span className="field__label">Expires In (minutes)</span>
               <input className="field__control" type="number" min={5} max={1440} value={form.expiresInMinutes} onChange={e => setForm(f => ({ ...f, expiresInMinutes: Number(e.target.value) }))} />
             </label>
+            <ConversationModeSelector value={conversationMode} onChange={setConversationMode} />
             <div className="admin-form-actions">
               <button className="button button--primary" type="submit">Create</button>
               <button className="button button--ghost" type="button" onClick={() => setCreating(false)}>Cancel</button>

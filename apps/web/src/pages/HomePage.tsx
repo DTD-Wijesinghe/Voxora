@@ -10,7 +10,7 @@ export function HomePage({ onJoin, onLogin }: HomePageProps) {
     <div className="marketing-shell">
       <header className="topbar">
         <BrandMark />
-        <span className="topbar__tag">Live translation, made human</span>
+        <span className="topbar__tag">Let’s break language barriers.</span>
         <button className="button button--ghost button--small" type="button" onClick={onLogin}>Login</button>
         <button className="button button--ghost topbar__action" type="button" onClick={onJoin}>Join a session</button>
       </header>
