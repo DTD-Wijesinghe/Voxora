@@ -1,14 +1,47 @@
 import type { FastifyInstance } from 'fastify';
+import { networkInterfaces } from 'os';
 import { isSessionMode, type CreateSessionRequest, type Session } from '@voxora/contracts';
 import { adminSessions, createUniqueJoinCode, recordSessionHistory, sessions } from './store.js';
 
 const DEFAULT_LARGE_AUDIENCE_LIMIT = 500;
+
+/** Returns the active Wi-Fi or LAN IPv4 address, prioritizing real Wi-Fi/Ethernet subnets over virtual adapters (e.g. VirtualBox 192.168.56.x). */
+function getLocalIp(): string {
+  if (process.env.HOST_IP) return process.env.HOST_IP;
+  const interfaces = networkInterfaces();
+
+  // Prioritize active Wi-Fi interfaces
+  for (const [name, ifaces] of Object.entries(interfaces)) {
+    if (/wi-?fi|wlan/i.test(name)) {
+      const match = ifaces?.find(i => i.family === 'IPv4' && !i.internal);
+      if (match) return match.address;
+    }
+  }
+
+  // Fallback: search non-internal IPv4 skipping typical host-only/virtual adapter subnets (192.168.56.x)
+  for (const ifaces of Object.values(interfaces)) {
+    for (const iface of ifaces ?? []) {
+      if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('192.168.56.')) {
+        return iface.address;
+      }
+    }
+  }
+  return '127.0.0.1';
+}
+
+export function getSessionWebOrigin(): string {
+  const webPort = process.env.WEB_PORT ?? '5173';
+  return process.env.WEB_ORIGIN?.includes('localhost')
+    ? `http://${getLocalIp()}:${webPort}`
+    : (process.env.WEB_ORIGIN ?? `http://${getLocalIp()}:${webPort}`);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export async function registerSessionRoutes(app: FastifyInstance): Promise<void> {
+  const webOrigin = getSessionWebOrigin();
   app.post<{ Body: CreateSessionRequest }>('/api/sessions', async (request, reply) => {
     const body: unknown = request.body;
     if (!isRecord(body)) {
@@ -40,10 +73,11 @@ export async function registerSessionRoutes(app: FastifyInstance): Promise<void>
       ? requestedLimit ?? 2
       : requestedLimit ?? DEFAULT_LARGE_AUDIENCE_LIMIT;
     const id = crypto.randomUUID();
+    const joinCode = createUniqueJoinCode();
     const now = new Date();
     const session: Session = {
       id,
-      joinCode: createUniqueJoinCode(),
+      joinCode,
       status: 'connecting',
       participants: [{
         id: crypto.randomUUID(),
@@ -54,6 +88,7 @@ export async function registerSessionRoutes(app: FastifyInstance): Promise<void>
       }],
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
+      qrUrl: `${webOrigin}/join?code=${joinCode}`,
       mode,
       participantLimit,
     };
