@@ -53,6 +53,8 @@ export class TranslatedAudioPlayback {
   private state: TranslatedAudioPlaybackState = 'IDLE';
   private muted = false;
   private playedChunks = 0;
+  /** Guard against repeated audio: tracks sequence numbers that have already been scheduled. */
+  private readonly playedSequences = new Set<number>();
 
   public constructor(options: TranslatedAudioPlaybackOptions) {
     if (!Number.isFinite(options.sampleRate) || options.sampleRate <= 0) {
@@ -139,6 +141,7 @@ export class TranslatedAudioPlayback {
     this.clearScheduledPlayback();
     this.clearGapTimer();
     this.buffer.clear();
+    this.playedSequences.clear();
     this.closeContext();
     this.muted = false;
     this.setState('STOPPED');
@@ -167,6 +170,10 @@ export class TranslatedAudioPlayback {
     if (this.gain !== null) {
       this.gain.gain.setValueAtTime(0, this.context?.currentTime ?? 0);
     }
+    // Stop in-flight sources immediately so audio cuts off without delay.
+    this.clearScheduledPlayback();
+    this.buffer.clear();
+    this.clearGapTimer();
     if (this.state === 'PLAYING') {
       this.setState('MUTED');
     }
@@ -187,6 +194,7 @@ export class TranslatedAudioPlayback {
     this.clearScheduledPlayback();
     this.clearGapTimer();
     this.buffer.clear(initialSequence);
+    this.playedSequences.clear();
     this.nextStartTime = this.context?.currentTime ?? 0;
     this.publishDiagnostics();
   }
@@ -249,6 +257,14 @@ export class TranslatedAudioPlayback {
       if (chunk === null) {
         break;
       }
+
+      // Prevent repeated audio: skip chunks we have already scheduled
+      if (this.playedSequences.has(chunk.sequence)) {
+        this.playedChunks += 1;
+        this.publishDiagnostics();
+        continue;
+      }
+      this.playedSequences.add(chunk.sequence);
 
       const samples = this.decodePcm16(chunk.pcm16);
       const audioBuffer = context.createBuffer(1, samples.length, this.sampleRate);

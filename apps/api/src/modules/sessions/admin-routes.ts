@@ -8,7 +8,7 @@ import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest
 function getLocalIp(): string {
   if (process.env.HOST_IP) return process.env.HOST_IP;
   const interfaces = networkInterfaces();
-  
+
   // Prioritize active Wi-Fi interfaces
   for (const [name, ifaces] of Object.entries(interfaces)) {
     if (/wi-?fi|wlan/i.test(name)) {
