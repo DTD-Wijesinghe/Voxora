@@ -17,6 +17,7 @@ import {
   getSessionHistory,
   listSessionHistory,
   recordSessionHistory,
+  removeSessionParticipant,
   sessions,
   sessionTurnStates,
   startSpeakerTurn,
@@ -685,6 +686,157 @@ describe('session lifecycle routes', () => {
     expect(adminSessions.has(session.id)).toBe(false);
     expect(getSessionHistory(session.id)).toBeUndefined();
     expect(listSessionHistory()).toHaveLength(0);
+  });
+
+  it('lets an admin remove a non-host participant only from the addressed session and refreshes history', async () => {
+    const firstSession = await createLiveSession('First');
+    const secondSession = await createLiveSession('Second');
+    const removedParticipant = firstSession.participants[1]!;
+    const otherSessionParticipant = secondSession.participants[1]!;
+
+    const wrongSession = await app.inject({
+      method: 'DELETE',
+      url: `/api/admin/sessions/${secondSession.id}/participants/${removedParticipant.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(wrongSession.statusCode).toBe(404);
+    expect(wrongSession.json()).toMatchObject({ code: 'PARTICIPANT_NOT_IN_SESSION' });
+
+    const removed = await app.inject({
+      method: 'DELETE',
+      url: `/api/admin/sessions/${firstSession.id}/participants/${removedParticipant.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json()).toMatchObject({
+      event: {
+        event: 'participant.left',
+        version: 1,
+        sessionId: firstSession.id,
+        payload: {
+          participantId: removedParticipant.id,
+          role: 'speaker',
+          reason: 'removed',
+        },
+      },
+    });
+    expect(isValidVoxoraTimestamp(removed.json().event.timestamp)).toBe(true);
+
+    expect(sessions.get(firstSession.id)?.participants.map(participant => participant.id))
+      .toEqual([firstSession.participants[0]!.id]);
+    expect(sessions.get(secondSession.id)?.participants.map(participant => participant.id))
+      .toContain(otherSessionParticipant.id);
+    expect(getSessionHistory(firstSession.id)?.participants.map(participant => participant.id))
+      .toEqual([firstSession.participants[0]!.id]);
+    expect(getSessionHistory(secondSession.id)?.participants.map(participant => participant.id))
+      .toContain(otherSessionParticipant.id);
+  });
+
+  it('returns consistent not-found errors for unknown sessions and participants', async () => {
+    const unknownSession = await app.inject({
+      method: 'DELETE',
+      url: '/api/admin/sessions/missing-session/participants/missing-participant',
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(unknownSession.statusCode).toBe(404);
+    expect(unknownSession.json()).toMatchObject({ code: 'SESSION_NOT_FOUND' });
+
+    const session = await createLiveSession();
+    const unknownParticipant = await app.inject({
+      method: 'DELETE',
+      url: `/api/admin/sessions/${session.id}/participants/missing-participant`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(unknownParticipant.statusCode).toBe(404);
+    expect(unknownParticipant.json()).toMatchObject({ code: 'PARTICIPANT_NOT_IN_SESSION' });
+    expect(sessions.get(session.id)?.participants).toHaveLength(2);
+  });
+
+  it('rejects removal of the session host without changing the session', async () => {
+    const session = await createLiveSession();
+    const host = session.participants.find(participant => participant.isHost)!;
+
+    const response = await app.inject({
+      method: 'DELETE',
+      url: `/api/admin/sessions/${session.id}/participants/${host.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ code: 'HOST_CANNOT_BE_REMOVED' });
+    expect(sessions.get(session.id)?.participants.map(participant => participant.id))
+      .toEqual(session.participants.map(participant => participant.id));
+    expect(getSessionHistory(session.id)?.participants).toHaveLength(2);
+  });
+
+  it('handles repeated participant removal without further mutation', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[1]!;
+    const url = `/api/admin/sessions/${session.id}/participants/${participant.id}`;
+    const headers = { authorization: `Bearer ${adminToken}` };
+
+    const firstRemoval = await app.inject({ method: 'DELETE', url, headers });
+    const repeatedRemoval = await app.inject({ method: 'DELETE', url, headers });
+
+    expect(firstRemoval.statusCode).toBe(200);
+    expect(repeatedRemoval.statusCode).toBe(404);
+    expect(repeatedRemoval.json()).toMatchObject({ code: 'PARTICIPANT_NOT_IN_SESSION' });
+    expect(sessions.get(session.id)?.participants.map(candidate => candidate.id))
+      .toEqual([session.participants[0]!.id]);
+    expect(getSessionHistory(session.id)?.participants.map(candidate => candidate.id))
+      .toEqual([session.participants[0]!.id]);
+  });
+
+  it('requires admin authorization before removing a participant', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[1]!;
+
+    const response = await app.inject({
+      method: 'DELETE',
+      url: `/api/admin/sessions/${session.id}/participants/${participant.id}`,
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(sessions.get(session.id)?.participants).toHaveLength(2);
+  });
+
+  it('clears an active speaker turn and advances order when that speaker is removed', async () => {
+    const session = await createLiveSession();
+    const host = session.participants[0]!;
+    const speaker = session.participants[1]!;
+    expect(startSpeakerTurn(session.id, host.id).ok).toBe(true);
+    expect(endSpeakerTurn(session.id, host.id).ok).toBe(true);
+    expect(startSpeakerTurn(session.id, speaker.id).ok).toBe(true);
+
+    const result = removeSessionParticipant(session.id, speaker.id);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.event.payload).toMatchObject({
+      participantId: speaker.id,
+      role: 'speaker',
+      reason: 'removed',
+    });
+    expect(result.state).toEqual({ activeTurn: null, nextParticipantId: host.id });
+    expect(getSessionTurnState(session.id)).toEqual(result.state);
+    expect(startSpeakerTurn(session.id, host.id).ok).toBe(true);
+  });
+
+  it('recalculates turn order when the next eligible speaker is removed', async () => {
+    const session = await createLiveSession();
+    const host = session.participants[0]!;
+    const nextSpeaker = session.participants[1]!;
+    expect(startSpeakerTurn(session.id, host.id).ok).toBe(true);
+    expect(endSpeakerTurn(session.id, host.id).ok).toBe(true);
+    expect(getSessionTurnState(session.id)?.nextParticipantId).toBe(nextSpeaker.id);
+
+    const result = removeSessionParticipant(session.id, nextSpeaker.id);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.state).toEqual({ activeTurn: null, nextParticipantId: host.id });
+    expect(startSpeakerTurn(session.id, host.id).ok).toBe(true);
   });
 
   it('accepts supported regular session modes and configured audience capacity', async () => {
