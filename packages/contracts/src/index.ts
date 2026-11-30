@@ -8,6 +8,7 @@ export interface AdminSession {
   participantLimit: number;
   participants: Participant[];
   createdAt: string;
+  endedAt?: string;
   expiresAt: string;
   qrUrl: string;
   mode?: SessionMode;
@@ -47,8 +48,23 @@ export interface Session {
   status: SessionStatus;
   participants: Participant[];
   expiresAt: string;
+  createdAt?: string;
+  endedAt?: string;
   mode?: SessionMode;
   participantLimit?: number;
+}
+
+export interface SessionHistoryEntry {
+  sessionId: string;
+  sessionType: 'regular' | 'admin';
+  title?: string;
+  status: SessionStatus;
+  mode?: SessionMode;
+  participantLimit?: number;
+  createdAt?: string;
+  endedAt?: string;
+  expiresAt: string;
+  participants: Participant[];
 }
 
 export interface CreateSessionRequest {

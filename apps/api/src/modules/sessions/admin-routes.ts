@@ -1,7 +1,15 @@
 import type { FastifyInstance } from 'fastify';
 import { networkInterfaces } from 'os';
 import { isSessionMode, type Participant } from '@voxora/contracts';
-import { adminSessions, createUniqueJoinCode, findSessionByJoinCode, sessions } from './store.js';
+import {
+  adminSessions,
+  clearSessionTurnState,
+  createUniqueJoinCode,
+  findSessionByJoinCode,
+  recordSessionHistory,
+  removeSessionHistory,
+  sessions,
+} from './store.js';
 import { requireAdmin } from '../auth/routes.js';
 import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionMode, SessionStatus } from './store.js';
 
@@ -104,6 +112,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       mode,
     };
     adminSessions.set(id, session);
+    recordSessionHistory(session);
     return reply.code(201).send(session);
   });
 
@@ -146,9 +155,16 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
 
     if (title !== undefined) session.title = title;
     if (participantLimit !== undefined) session.participantLimit = participantLimit;
-    if (status !== undefined) session.status = status;
+    if (status !== undefined) {
+      if (status === 'ended') {
+        if (session.status !== 'ended') session.endedAt = new Date().toISOString();
+        clearSessionTurnState(session.id);
+      }
+      session.status = status;
+    }
     if (mode !== undefined) session.mode = mode;
     adminSessions.set(session.id, session);
+    recordSessionHistory(session);
     return reply.send(session);
   });
 
@@ -159,6 +175,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
     }
     adminSessions.delete(request.params.id);
+    removeSessionHistory(request.params.id);
     return reply.code(204).send();
   });
 
@@ -221,6 +238,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       } else {
         sessions.set(session.id, session);
       }
+      recordSessionHistory(session);
 
       return reply.send(session);
     },

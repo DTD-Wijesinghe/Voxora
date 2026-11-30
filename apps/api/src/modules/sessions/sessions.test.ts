@@ -1,13 +1,22 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { AdminSession, Session } from '@voxora/contracts';
+import { isValidVoxoraTimestamp, type AdminSession, type Session } from '@voxora/contracts';
 import { revokeToken, issueToken } from '../auth/store.js';
 import { registerAdminRoutes } from './admin-routes.js';
 import { registerSessionRoutes } from './routes.js';
 import {
+  createCaptionFinalEvent,
+  createCaptionInterimEvent,
+  createTranslationCompletedEvent,
+} from './session-event-mapping.js';
+import {
   adminSessions,
+  clearSessionHistory,
   endSpeakerTurn,
   getSessionTurnState,
+  getSessionHistory,
+  listSessionHistory,
+  recordSessionHistory,
   sessions,
   sessionTurnStates,
   startSpeakerTurn,
@@ -21,6 +30,7 @@ describe('session lifecycle routes', () => {
     sessions.clear();
     adminSessions.clear();
     sessionTurnStates.clear();
+    clearSessionHistory();
     app = Fastify({ logger: false });
     await registerSessionRoutes(app);
     await registerAdminRoutes(app);
@@ -82,8 +92,528 @@ describe('session lifecycle routes', () => {
       status: 'connecting',
       participants: [{ displayName: 'Host', targetLanguage: 'en', isHost: true, role: 'organizer' }],
     });
+    expect(isValidVoxoraTimestamp(result.body.createdAt)).toBe(true);
     expect(typeof result.body.joinCode).toBe('string');
     expect((result.body.joinCode as string)).toMatch(/^[A-F0-9]{6}$/);
+  });
+
+  it('creates valid ISO creation timestamps for regular and admin sessions', async () => {
+    const regular = await createSession();
+    const admin = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+
+    expect(isValidVoxoraTimestamp(regular.body.createdAt)).toBe(true);
+    expect(isValidVoxoraTimestamp((admin.json() as AdminSession).createdAt)).toBe(true);
+  });
+
+  it('keeps new session metadata optional for legacy session objects', () => {
+    const legacySession: Session = {
+      id: 'legacy-session',
+      joinCode: 'LEG123',
+      status: 'connecting',
+      participants: [{ id: 'legacy-host', displayName: 'Host', targetLanguage: 'en', isHost: true }],
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+
+    expect(legacySession.createdAt).toBeUndefined();
+    expect(legacySession.endedAt).toBeUndefined();
+    expect(getSessionHistory(legacySession.id)).toBeUndefined();
+  });
+
+  it('records a session history snapshot and preserves participant metadata', async () => {
+    const created = await createSession();
+    const session = created.body as unknown as Session;
+    const history = getSessionHistory(session.id);
+
+    expect(history).toMatchObject({
+      sessionId: session.id,
+      sessionType: 'regular',
+      status: 'connecting',
+      mode: 'personal_two_way',
+      createdAt: session.createdAt,
+      participants: [{
+        id: session.participants[0]?.id,
+        displayName: 'Host',
+        targetLanguage: 'en',
+        isHost: true,
+        role: 'organizer',
+      }],
+    });
+
+    await join(session.joinCode, 'Guest', 'si');
+    const updatedHistory = getSessionHistory(session.id);
+    expect(updatedHistory?.status).toBe('live');
+    expect(updatedHistory?.participants).toHaveLength(2);
+    expect(updatedHistory?.participants[1]).toMatchObject({
+      displayName: 'Guest',
+      targetLanguage: 'si',
+      isHost: false,
+      role: 'speaker',
+    });
+    expect(listSessionHistory()).toHaveLength(1);
+  });
+
+  it('maps a live participant transcript to an interim caption without changing its text', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[0]!;
+    const timestamp = new Date().toISOString();
+    const result = createCaptionInterimEvent({
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'organizer',
+      captionId: 'caption-1',
+      language: 'en',
+      text: '  Hello there  ',
+      timestamp,
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      event: {
+        event: 'caption.interim',
+        version: 1,
+        sessionId: session.id,
+        timestamp,
+        payload: {
+          participantId: participant.id,
+          role: 'organizer',
+          captionId: 'caption-1',
+          language: 'en',
+          text: '  Hello there  ',
+        },
+      },
+    });
+  });
+
+  it('maps a final caption for a live session participant', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[1]!;
+    const result = createCaptionFinalEvent({
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'speaker',
+      captionId: 'caption-2',
+      language: 'si',
+      text: 'Ayubowan.',
+      timestamp: new Date().toISOString(),
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      event: {
+        event: 'caption.final',
+        sessionId: session.id,
+        payload: { participantId: participant.id, role: 'speaker', captionId: 'caption-2' },
+      },
+    });
+  });
+
+  it('rejects unknown, non-live, and expired sessions for transcript mapping', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[0]!;
+    const input = {
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'organizer' as const,
+      captionId: 'caption-1',
+      language: 'en',
+      text: 'Hello',
+      timestamp: new Date().toISOString(),
+    };
+
+    expect(createCaptionInterimEvent({ ...input, sessionId: 'unknown-session' })).toMatchObject({
+      ok: false,
+      error: { code: 'SESSION_NOT_FOUND' },
+    });
+
+    const stored = sessions.get(session.id)!;
+    stored.status = 'connecting';
+    expect(createCaptionInterimEvent(input)).toMatchObject({
+      ok: false,
+      error: { code: 'SESSION_NOT_LIVE' },
+    });
+
+    stored.status = 'live';
+    stored.expiresAt = new Date(Date.now() - 1_000).toISOString();
+    expect(createCaptionInterimEvent(input)).toMatchObject({
+      ok: false,
+      error: { code: 'SESSION_EXPIRED' },
+    });
+  });
+
+  it('rejects unknown participants and participants from a different session', async () => {
+    const session = await createLiveSession('First');
+    const otherSession = await createLiveSession('Second');
+    const input = {
+      sessionId: session.id,
+      participantId: 'unknown-participant',
+      role: 'organizer' as const,
+      captionId: 'caption-1',
+      language: 'en',
+      text: 'Hello',
+      timestamp: new Date().toISOString(),
+    };
+
+    expect(createCaptionInterimEvent(input)).toMatchObject({
+      ok: false,
+      error: { code: 'PARTICIPANT_NOT_IN_SESSION' },
+    });
+    expect(createCaptionInterimEvent({
+      ...input,
+      participantId: otherSession.participants[0]!.id,
+    })).toMatchObject({
+      ok: false,
+      error: { code: 'PARTICIPANT_NOT_IN_SESSION' },
+    });
+  });
+
+  it('rejects invalid and mismatched participant roles', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[0]!;
+    const input = {
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'organizer' as const,
+      captionId: 'caption-1',
+      language: 'en',
+      text: 'Hello',
+      timestamp: new Date().toISOString(),
+    };
+
+    expect(createCaptionInterimEvent({ ...input, role: 'moderator' as never })).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_PARTICIPANT_ROLE' },
+    });
+    expect(createCaptionInterimEvent({ ...input, role: 'speaker' })).toMatchObject({
+      ok: false,
+      error: { code: 'PARTICIPANT_ROLE_MISMATCH' },
+    });
+  });
+
+  it('rejects empty caption text and language and invalid timestamps', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[0]!;
+    const input = {
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'organizer' as const,
+      captionId: 'caption-1',
+      language: 'en',
+      text: 'Hello',
+      timestamp: new Date().toISOString(),
+    };
+
+    expect(createCaptionInterimEvent({ ...input, text: '  ' })).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_TEXT' },
+    });
+    expect(createCaptionInterimEvent({ ...input, language: '' })).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_LANGUAGE' },
+    });
+    expect(createCaptionInterimEvent({ ...input, timestamp: 'invalid' })).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_TIMESTAMP' },
+    });
+  });
+
+  it('maps only a complete caller-correlated translation pair', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[0]!;
+    const timestamp = new Date().toISOString();
+    const input = {
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'organizer' as const,
+      captionId: 'caption-pair-1',
+      sourceLanguage: 'en',
+      targetLanguage: 'si',
+      originalText: 'Good morning.',
+      translatedText: 'Good morning (translated).',
+      timestamp,
+    };
+
+    expect(createTranslationCompletedEvent(input)).toEqual({
+      ok: true,
+      event: {
+        event: 'translation.completed',
+        version: 1,
+        sessionId: session.id,
+        timestamp,
+        payload: {
+          participantId: participant.id,
+          role: 'organizer',
+          captionId: 'caption-pair-1',
+          sourceLanguage: 'en',
+          targetLanguage: 'si',
+          originalText: 'Good morning.',
+          translatedText: 'Good morning (translated).',
+        },
+      },
+    });
+  });
+
+  it('rejects translation mappings with missing correlation or required pair fields', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[0]!;
+    const input = {
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'organizer' as const,
+      captionId: 'caption-pair-1',
+      sourceLanguage: 'en',
+      targetLanguage: 'si',
+      originalText: 'Good morning.',
+      translatedText: 'Good morning (translated).',
+      timestamp: new Date().toISOString(),
+    };
+
+    expect(createTranslationCompletedEvent({ ...input, captionId: '' })).toMatchObject({
+      ok: false,
+      error: { code: 'MISSING_CORRELATION_INFORMATION' },
+    });
+    expect(createTranslationCompletedEvent({ ...input, originalText: '' })).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_TEXT' },
+    });
+    expect(createTranslationCompletedEvent({ ...input, sourceLanguage: '' })).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_LANGUAGE' },
+    });
+  });
+
+  it('updates one history entry across repeated session snapshots', async () => {
+    const created = await createSession();
+    const session = created.body as unknown as Session;
+
+    recordSessionHistory(session);
+    recordSessionHistory(session);
+
+    expect(listSessionHistory()).toHaveLength(1);
+    expect(getSessionHistory(session.id)?.participants).toHaveLength(1);
+  });
+
+  it('retrieves history by session ID and returns undefined for unknown IDs', async () => {
+    const created = await createSession();
+    const session = created.body as unknown as Session;
+
+    expect(getSessionHistory(session.id)?.sessionId).toBe(session.id);
+    expect(getSessionHistory('unknown-session')).toBeUndefined();
+  });
+
+  it('returns multiple history entries newest first with deterministic ties', async () => {
+    const older = (await createSession({ displayName: 'Older', targetLanguage: 'en' })).body as unknown as Session;
+    const tiedRegular = (await createSession({ displayName: 'Tied', targetLanguage: 'en' })).body as unknown as Session;
+    const tiedAdmin = (await createAdminSession({ title: 'Tied Admin', participantLimit: 25 })).json() as AdminSession;
+
+    recordSessionHistory({ ...older, createdAt: '2026-01-01T00:00:00.000Z' });
+    recordSessionHistory({ ...tiedRegular, createdAt: '2026-02-01T00:00:00.000Z' });
+    recordSessionHistory({ ...tiedAdmin, createdAt: '2026-02-01T00:00:00.000Z' });
+
+    const expectedTiedOrder = [tiedRegular.id, tiedAdmin.id].sort();
+    expect(listSessionHistory().map(entry => entry.sessionId)).toEqual([
+      ...expectedTiedOrder,
+      older.id,
+    ]);
+  });
+
+  it('filters history by status and session type without mixing regular and admin sessions', async () => {
+    const regular = (await createSession()).body as unknown as Session;
+    const admin = (await createAdminSession({ title: 'Town Hall', participantLimit: 25 })).json() as AdminSession;
+
+    const joinedRegular = await join(regular.joinCode, 'Guest');
+    expect(joinedRegular.statusCode).toBe(200);
+    const endedAdmin = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${admin.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+    expect(endedAdmin.statusCode).toBe(200);
+
+    expect(listSessionHistory({ status: 'live' }).map(entry => entry.sessionId)).toEqual([regular.id]);
+    expect(listSessionHistory({ status: 'ended' }).map(entry => entry.sessionId)).toEqual([admin.id]);
+    expect(listSessionHistory({ sessionType: 'regular' }).map(entry => entry.sessionType)).toEqual(['regular']);
+    expect(listSessionHistory({ sessionType: 'admin' }).map(entry => entry.sessionType)).toEqual(['admin']);
+    expect(listSessionHistory({ status: 'live', sessionType: 'admin' })).toEqual([]);
+  });
+
+  it('returns copied history snapshots that cannot mutate internal entries', async () => {
+    const regular = (await createSession()).body as unknown as Session;
+    const byId = getSessionHistory(regular.id)!;
+    byId.status = 'ended';
+    byId.participants[0]!.displayName = 'Mutated by ID';
+
+    const fromList = listSessionHistory()[0]!;
+    fromList.participants[0]!.targetLanguage = 'mutated';
+
+    expect(getSessionHistory(regular.id)).toMatchObject({
+      status: 'connecting',
+      participants: [{ displayName: 'Host', targetLanguage: 'en' }],
+    });
+    expect(listSessionHistory()[0]?.participants[0]?.targetLanguage).toBe('en');
+  });
+
+  it('preserves history timestamps when a later snapshot omits optional timestamps', async () => {
+    const regular = (await createSession()).body as unknown as Session;
+    const originalCreatedAt = getSessionHistory(regular.id)?.createdAt;
+    const legacySnapshot = { ...regular };
+    delete legacySnapshot.createdAt;
+    recordSessionHistory(legacySnapshot);
+
+    expect(getSessionHistory(regular.id)?.createdAt).toBe(originalCreatedAt);
+    expect(getSessionHistory(regular.id)?.endedAt).toBeUndefined();
+
+    const admin = (await createAdminSession({ title: 'Town Hall', participantLimit: 25 })).json() as AdminSession;
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${admin.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+    const endedSession = ended.json() as AdminSession;
+    const adminSnapshot = { ...endedSession };
+    delete adminSnapshot.endedAt;
+    recordSessionHistory(adminSnapshot);
+
+    expect(getSessionHistory(admin.id)?.endedAt).toBe(endedSession.endedAt);
+  });
+
+  it('records admin status transitions and preserves optional endedAt compatibility', async () => {
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const session = created.json() as AdminSession;
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended', title: 'Updated Town Hall', participantLimit: 30 },
+    });
+    const updated = ended.json() as AdminSession;
+
+    expect(ended.statusCode).toBe(200);
+    expect(isValidVoxoraTimestamp(updated.endedAt)).toBe(true);
+    expect(getSessionHistory(session.id)).toMatchObject({
+      sessionType: 'admin',
+      title: 'Updated Town Hall',
+      status: 'ended',
+      participantLimit: 30,
+      createdAt: session.createdAt,
+      endedAt: updated.endedAt,
+      participants: [],
+    });
+
+    const legacyAdminSession: AdminSession = {
+      id: 'legacy-admin',
+      title: 'Legacy Town Hall',
+      joinCode: 'LEG999',
+      status: 'connecting',
+      participantLimit: 25,
+      participants: [],
+      createdAt: updated.createdAt,
+      expiresAt: updated.expiresAt,
+      qrUrl: updated.qrUrl,
+    };
+    expect(legacyAdminSession.endedAt).toBeUndefined();
+  });
+
+  it('clears an active turn and keeps history consistent when an admin ends a session', async () => {
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const adminSession = created.json() as AdminSession;
+    const joined = await join(adminSession.joinCode, 'Organizer');
+    const session = joined.json() as AdminSession;
+    const participant = session.participants[0]!;
+    const startedAt = new Date().toISOString();
+    expect(startSpeakerTurn(session.id, participant.id, startedAt).ok).toBe(true);
+
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+
+    expect(ended.statusCode).toBe(200);
+    expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
+    expect(startSpeakerTurn(session.id, participant.id)).toMatchObject({
+      ok: false,
+      code: 'SESSION_NOT_LIVE',
+    });
+    expect(endSpeakerTurn(session.id, participant.id)).toMatchObject({
+      ok: false,
+      code: 'SESSION_NOT_LIVE',
+    });
+    expect(getSessionHistory(session.id)).toMatchObject({
+      status: 'ended',
+      endedAt: (ended.json() as AdminSession).endedAt,
+      participants: [{ id: participant.id, role: 'organizer' }],
+    });
+  });
+
+  it('clears turn ownership when ending a session that has no active turn', async () => {
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const adminSession = created.json() as AdminSession;
+    const joined = await join(adminSession.joinCode, 'Organizer');
+    const session = joined.json() as AdminSession;
+    const participant = session.participants[0]!;
+
+    expect(getSessionTurnState(session.id)).toMatchObject({
+      activeTurn: null,
+      nextParticipantId: participant.id,
+    });
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+
+    expect(ended.statusCode).toBe(200);
+    expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
+  });
+
+  it('handles repeated session ending without changing the original end timestamp', async () => {
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const adminSession = created.json() as AdminSession;
+    const joined = await join(adminSession.joinCode, 'Organizer');
+    const session = joined.json() as AdminSession;
+    const participant = session.participants[0]!;
+    expect(startSpeakerTurn(session.id, participant.id).ok).toBe(true);
+
+    const firstEnd = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+    const firstEndedAt = (firstEnd.json() as AdminSession).endedAt;
+    const repeatedEnd = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+
+    expect(firstEnd.statusCode).toBe(200);
+    expect(repeatedEnd.statusCode).toBe(200);
+    expect((repeatedEnd.json() as AdminSession).endedAt).toBe(firstEndedAt);
+    expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
+    expect(getSessionHistory(session.id)?.endedAt).toBe(firstEndedAt);
+  });
+
+  it('removes admin history when the existing admin delete operation removes a session', async () => {
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const session = created.json() as AdminSession;
+    expect(getSessionHistory(session.id)).toBeDefined();
+
+    const deleted = await app.inject({
+      method: 'DELETE',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+
+    expect(deleted.statusCode).toBe(204);
+    expect(adminSessions.has(session.id)).toBe(false);
+    expect(getSessionHistory(session.id)).toBeUndefined();
+    expect(listSessionHistory()).toHaveLength(0);
   });
 
   it('accepts supported regular session modes and configured audience capacity', async () => {
@@ -402,12 +932,20 @@ describe('session lifecycle routes', () => {
   it('rejects turns for expired sessions', async () => {
     const session = await createLiveSession();
     const stored = sessions.get(session.id)!;
+    const participant = session.participants[0]!;
+    expect(startSpeakerTurn(session.id, participant.id).ok).toBe(true);
     stored.expiresAt = new Date(Date.now() - 1000).toISOString();
 
-    expect(startSpeakerTurn(session.id, session.participants[0]!.id)).toMatchObject({
+    expect(startSpeakerTurn(session.id, session.participants[1]!.id)).toMatchObject({
       ok: false,
       code: 'SESSION_EXPIRED',
     });
+    expect(endSpeakerTurn(session.id, participant.id)).toMatchObject({
+      ok: false,
+      code: 'SESSION_EXPIRED',
+    });
+    expect(stored.status).toBe('live');
+    expect(getSessionTurnState(session.id)?.activeTurn?.participantId).toBe(participant.id);
   });
 
   it('enforces sequential order after the current turn explicitly ends', async () => {
