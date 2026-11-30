@@ -154,6 +154,13 @@ function speakingParticipants(session: Session | AdminSession): Participant[] {
   return session.participants.filter(participant => roleForParticipant(participant, session) !== 'attendee');
 }
 
+export function resetSessionTurnState(session: Session | AdminSession): void {
+  sessionTurnStates.set(session.id, {
+    activeTurn: null,
+    nextParticipantId: speakingParticipants(session)[0]?.id ?? null,
+  });
+}
+
 function cloneTurnState(state: SessionTurnState): SessionTurnState {
   return {
     activeTurn: state.activeTurn ? { ...state.activeTurn } : null,

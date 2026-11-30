@@ -25,12 +25,15 @@ import {
 describe('session lifecycle routes', () => {
   let app: FastifyInstance;
   let adminToken: string;
+  let previousWebOrigin: string | undefined;
 
   beforeEach(async () => {
     sessions.clear();
     adminSessions.clear();
     sessionTurnStates.clear();
     clearSessionHistory();
+    previousWebOrigin = process.env.WEB_ORIGIN;
+    process.env.WEB_ORIGIN = 'https://voxora.test';
     app = Fastify({ logger: false });
     await registerSessionRoutes(app);
     await registerAdminRoutes(app);
@@ -44,6 +47,11 @@ describe('session lifecycle routes', () => {
   afterEach(async () => {
     revokeToken(adminToken);
     await app.close();
+    if (previousWebOrigin === undefined) {
+      delete process.env.WEB_ORIGIN;
+    } else {
+      process.env.WEB_ORIGIN = previousWebOrigin;
+    }
   });
 
   async function createSession(payload: Record<string, unknown> = {
@@ -103,6 +111,18 @@ describe('session lifecycle routes', () => {
 
     expect(isValidVoxoraTimestamp(regular.body.createdAt)).toBe(true);
     expect(isValidVoxoraTimestamp((admin.json() as AdminSession).createdAt)).toBe(true);
+  });
+
+  it('generates compatible frontend join URLs with six-character codes', async () => {
+    const regular = await createSession();
+    const admin = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const regularJoinCode = regular.body.joinCode as string;
+    const adminSession = admin.json() as AdminSession;
+
+    expect(regularJoinCode).toMatch(/^[A-F0-9]{6}$/);
+    expect(regular.body.qrUrl).toBe(`https://voxora.test/join?code=${regularJoinCode}`);
+    expect(adminSession.joinCode).toMatch(/^[A-F0-9]{6}$/);
+    expect(adminSession.qrUrl).toBe(`https://voxora.test/join?code=${adminSession.joinCode}`);
   });
 
   it('keeps new session metadata optional for legacy session objects', () => {
@@ -597,6 +617,57 @@ describe('session lifecycle routes', () => {
     expect((repeatedEnd.json() as AdminSession).endedAt).toBe(firstEndedAt);
     expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
     expect(getSessionHistory(session.id)?.endedAt).toBe(firstEndedAt);
+  });
+
+  it('reactivates an ended session with reset turn order and preserved endedAt', async () => {
+    const created = await createAdminSession({
+      title: 'Two-way session',
+      participantLimit: 2,
+      mode: 'personal_two_way',
+    });
+    const initialSession = created.json() as AdminSession;
+    const organizerJoin = await join(initialSession.joinCode, 'Organizer', 'en');
+    const afterOrganizerJoin = organizerJoin.json() as AdminSession;
+    const speakerJoin = await join(initialSession.joinCode, 'Speaker', 'es');
+    const session = speakerJoin.json() as AdminSession;
+    const organizer = afterOrganizerJoin.participants[0]!;
+    const speaker = session.participants[1]!;
+
+    expect(startSpeakerTurn(session.id, organizer.id, new Date(Date.now() - 1_000).toISOString()).ok).toBe(true);
+    expect(endSpeakerTurn(session.id, organizer.id, new Date().toISOString()).ok).toBe(true);
+    expect(getSessionTurnState(session.id)?.nextParticipantId).toBe(speaker.id);
+
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+    const endedAt = (ended.json() as AdminSession).endedAt;
+    expect(ended.statusCode).toBe(200);
+    expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
+
+    const reactivated = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'live' },
+    });
+    const activeSession = reactivated.json() as AdminSession;
+
+    expect(reactivated.statusCode).toBe(200);
+    expect(activeSession.status).toBe('live');
+    expect(activeSession.endedAt).toBe(endedAt);
+    expect(getSessionTurnState(session.id)).toEqual({
+      activeTurn: null,
+      nextParticipantId: organizer.id,
+    });
+    expect(getSessionHistory(session.id)).toMatchObject({ status: 'live', endedAt });
+
+    const resumedStart = new Date().toISOString();
+    expect(startSpeakerTurn(session.id, organizer.id, resumedStart).ok).toBe(true);
+    expect(endSpeakerTurn(session.id, organizer.id, new Date(Date.now() + 1_000).toISOString()).ok).toBe(true);
+    expect(startSpeakerTurn(session.id, speaker.id, new Date(Date.now() + 1_000).toISOString()).ok).toBe(true);
   });
 
   it('removes admin history when the existing admin delete operation removes a session', async () => {

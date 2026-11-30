@@ -1,5 +1,4 @@
 import type { FastifyInstance } from 'fastify';
-import { networkInterfaces } from 'os';
 import { isSessionMode, type Participant } from '@voxora/contracts';
 import {
   adminSessions,
@@ -8,9 +7,11 @@ import {
   findSessionByJoinCode,
   recordSessionHistory,
   removeSessionHistory,
+  resetSessionTurnState,
   sessions,
 } from './store.js';
 import { requireAdmin } from '../auth/routes.js';
+import { getSessionWebOrigin } from './routes.js';
 import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionMode, SessionStatus } from './store.js';
 
 const SESSION_STATUSES = new Set<string>(['connecting', 'live', 'reconnecting', 'ended']);
@@ -23,35 +24,8 @@ function isSessionStatus(value: unknown): value is SessionStatus {
   return typeof value === 'string' && SESSION_STATUSES.has(value);
 }
 
-/** Returns the active Wi-Fi or LAN IPv4 address, prioritizing real Wi-Fi/Ethernet subnets over virtual adapters (e.g. VirtualBox 192.168.56.x). */
-function getLocalIp(): string {
-  if (process.env.HOST_IP) return process.env.HOST_IP;
-  const interfaces = networkInterfaces();
-
-  // Prioritize active Wi-Fi interfaces
-  for (const [name, ifaces] of Object.entries(interfaces)) {
-    if (/wi-?fi|wlan/i.test(name)) {
-      const match = ifaces?.find(i => i.family === 'IPv4' && !i.internal);
-      if (match) return match.address;
-    }
-  }
-
-  // Fallback: search non-internal IPv4 skipping typical host-only/virtual adapter subnets (192.168.56.x)
-  for (const ifaces of Object.values(interfaces)) {
-    for (const iface of ifaces ?? []) {
-      if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('192.168.56.')) {
-        return iface.address;
-      }
-    }
-  }
-  return '127.0.0.1';
-}
-
 export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
-  const webPort = process.env.WEB_PORT ?? '5173';
-  const webOrigin = process.env.WEB_ORIGIN?.includes('localhost')
-    ? `http://${getLocalIp()}:${webPort}`
-    : (process.env.WEB_ORIGIN ?? `http://${getLocalIp()}:${webPort}`);
+  const webOrigin = getSessionWebOrigin();
 
   // GET /api/admin/sessions – list all
   app.get('/api/admin/sessions', async (_request, reply) => {
@@ -155,14 +129,17 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
 
     if (title !== undefined) session.title = title;
     if (participantLimit !== undefined) session.participantLimit = participantLimit;
+    if (mode !== undefined) session.mode = mode;
     if (status !== undefined) {
+      const previousStatus = session.status;
       if (status === 'ended') {
-        if (session.status !== 'ended') session.endedAt = new Date().toISOString();
+        if (previousStatus !== 'ended') session.endedAt = new Date().toISOString();
         clearSessionTurnState(session.id);
+      } else if (previousStatus === 'ended') {
+        resetSessionTurnState(session);
       }
       session.status = status;
     }
-    if (mode !== undefined) session.mode = mode;
     adminSessions.set(session.id, session);
     recordSessionHistory(session);
     return reply.send(session);

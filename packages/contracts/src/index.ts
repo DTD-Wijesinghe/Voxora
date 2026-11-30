@@ -50,6 +50,7 @@ export interface Session {
   expiresAt: string;
   createdAt?: string;
   endedAt?: string;
+  qrUrl?: string;
   mode?: SessionMode;
   participantLimit?: number;
 }
