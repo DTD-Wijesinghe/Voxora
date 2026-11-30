@@ -1,7 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { networkInterfaces } from 'os';
 import { isSessionMode, type CreateSessionRequest, type Session } from '@voxora/contracts';
-import { adminSessions, createUniqueJoinCode, recordSessionHistory, sessions } from './store.js';
+import {
+  adminSessions,
+  createUniqueJoinCode,
+  expireSessionIfNeeded,
+  recordSessionHistory,
+  sessions,
+} from './store.js';
 
 const DEFAULT_LARGE_AUDIENCE_LIMIT = 500;
 
@@ -101,13 +107,19 @@ export async function registerSessionRoutes(app: FastifyInstance): Promise<void>
     const lookup = request.params.id.toUpperCase();
     const session = sessions.get(request.params.id)
       ?? Array.from(sessions.values()).find(candidate => candidate.joinCode === lookup);
-    if (session) return session;
+    if (session) {
+      expireSessionIfNeeded(session);
+      return session;
+    }
 
     // Fall back to looking up by joinCode across admin sessions
     const adminSession = Array.from(adminSessions.values()).find(
       s => s.id === request.params.id || s.joinCode === lookup,
     );
-    if (adminSession) return adminSession;
+    if (adminSession) {
+      expireSessionIfNeeded(adminSession);
+      return adminSession;
+    }
 
     return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session was not found' });
   });

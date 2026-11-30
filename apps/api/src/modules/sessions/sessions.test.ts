@@ -305,6 +305,86 @@ describe('session lifecycle routes', () => {
     })).toMatchObject({ ok: false, error: { code: 'PARTICIPANT_ROLE_MISMATCH' } });
   });
 
+  it('keeps expired event mapping side-effect free until a normal operation expires the session', async () => {
+    const session = await createLiveSession();
+    const host = session.participants[0]!;
+    expect(startSpeakerTurn(session.id, host.id).ok).toBe(true);
+    const expiredAt = new Date(Date.now() - 1_000).toISOString();
+    const stored = sessions.get(session.id)!;
+    stored.expiresAt = expiredAt;
+    const historyBefore = getSessionHistory(session.id);
+    const turnStateBefore = { ...sessionTurnStates.get(session.id)! };
+
+    const invalidTimestamp = createSessionEndedEvent({
+      sessionId: session.id,
+      timestamp: 'invalid',
+      endedByParticipantId: null,
+      endedByRole: null,
+      reason: 'expired',
+    });
+    expect(invalidTimestamp).toMatchObject({ ok: false, error: { code: 'INVALID_TIMESTAMP' } });
+
+    const invalidReason = createSessionEndedEvent({
+      sessionId: session.id,
+      timestamp: expiredAt,
+      endedByParticipantId: null,
+      endedByRole: null,
+      reason: 'unknown' as never,
+    });
+    expect(invalidReason).toMatchObject({ ok: false, error: { code: 'INVALID_EVENT_REASON' } });
+
+    const invalidActor = createSessionEndedEvent({
+      sessionId: session.id,
+      timestamp: expiredAt,
+      endedByParticipantId: 'missing-participant',
+      endedByRole: 'speaker',
+      reason: 'expired',
+    });
+    expect(invalidActor).toMatchObject({ ok: false, error: { code: 'PARTICIPANT_NOT_IN_SESSION' } });
+
+    for (const result of [invalidTimestamp, invalidReason, invalidActor]) {
+      expect(result.ok).toBe(false);
+      expect(stored.status).toBe('live');
+      expect(stored.endedAt).toBeUndefined();
+      expect(sessionTurnStates.get(session.id)).toEqual(turnStateBefore);
+      expect(getSessionHistory(session.id)).toEqual(historyBefore);
+    }
+
+    expect(createSessionEndedEvent({
+      sessionId: session.id,
+      timestamp: expiredAt,
+      endedByParticipantId: null,
+      endedByRole: null,
+      reason: 'expired',
+    })).toMatchObject({ ok: false, error: { code: 'SESSION_NOT_ENDED' } });
+    expect(stored.status).toBe('live');
+    expect(stored.endedAt).toBeUndefined();
+    expect(sessionTurnStates.get(session.id)).toEqual(turnStateBefore);
+    expect(getSessionHistory(session.id)).toEqual(historyBefore);
+
+    expect(startSpeakerTurn(session.id, host.id)).toMatchObject({
+      ok: false,
+      code: 'SESSION_EXPIRED',
+    });
+    expect(stored.status).toBe('ended');
+    expect(stored.endedAt).toBe(expiredAt);
+    expect(getSessionHistory(session.id)).toMatchObject({ status: 'ended', endedAt: expiredAt });
+
+    expect(createSessionEndedEvent({
+      sessionId: session.id,
+      timestamp: expiredAt,
+      endedByParticipantId: null,
+      endedByRole: null,
+    })).toMatchObject({
+      ok: true,
+      event: {
+        event: 'session.ended',
+        timestamp: expiredAt,
+        payload: { lifecycle: 'ended', reason: 'expired' },
+      },
+    });
+  });
+
   it('maps a live participant transcript to an interim caption without changing its text', async () => {
     const session = await createLiveSession();
     const participant = session.participants[0]!;
@@ -391,6 +471,9 @@ describe('session lifecycle routes', () => {
       ok: false,
       error: { code: 'SESSION_EXPIRED' },
     });
+    expect(stored.status).toBe('ended');
+    expect(stored.endedAt).toBe(stored.expiresAt);
+    expect(getSessionHistory(session.id)).toMatchObject({ status: 'ended', endedAt: stored.expiresAt });
   });
 
   it('rejects unknown participants and participants from a different session', async () => {
@@ -701,6 +784,85 @@ describe('session lifecycle routes', () => {
     });
   });
 
+  it('allows an admin to end a regular session and cleans up its turn and history', async () => {
+    const session = await createLiveSession();
+    const host = session.participants[0]!;
+    expect(startSpeakerTurn(session.id, host.id).ok).toBe(true);
+
+    const ended = await app.inject({
+      method: 'POST',
+      url: `/api/admin/sessions/${session.id}/end`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    const endedSession = ended.json() as Session;
+
+    expect(ended.statusCode).toBe(200);
+    expect(endedSession.status).toBe('ended');
+    expect(isValidVoxoraTimestamp(endedSession.endedAt)).toBe(true);
+    expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
+    expect(getSessionHistory(session.id)).toMatchObject({
+      status: 'ended',
+      endedAt: endedSession.endedAt,
+      participants: session.participants,
+    });
+    expect(startSpeakerTurn(session.id, host.id)).toMatchObject({
+      ok: false,
+      code: 'SESSION_NOT_LIVE',
+    });
+    expect(endSpeakerTurn(session.id, host.id)).toMatchObject({
+      ok: false,
+      code: 'SESSION_NOT_LIVE',
+    });
+    const joinAfterEnd = await join(session.joinCode, 'Late participant');
+    expect(joinAfterEnd.statusCode).toBe(410);
+    expect(joinAfterEnd.json()).toMatchObject({ code: 'SESSION_ENDED' });
+  });
+
+  it('requires admin authorization to end a regular session', async () => {
+    const session = await createLiveSession();
+
+    const response = await app.inject({
+      method: 'POST',
+      url: `/api/admin/sessions/${session.id}/end`,
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(sessions.get(session.id)?.status).toBe('live');
+    expect(sessions.get(session.id)?.endedAt).toBeUndefined();
+    expect(getSessionHistory(session.id)?.status).toBe('live');
+  });
+
+  it('returns not found when an admin tries to end an unknown session', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/admin/sessions/unknown-session/end',
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json()).toMatchObject({ code: 'SESSION_NOT_FOUND' });
+  });
+
+  it('handles repeated regular-session ending without changing endedAt', async () => {
+    const session = await createLiveSession();
+    const url = `/api/admin/sessions/${session.id}/end`;
+    const headers = { authorization: `Bearer ${adminToken}` };
+
+    const firstEnd = await app.inject({ method: 'POST', url, headers });
+    const firstEndedAt = (firstEnd.json() as Session).endedAt;
+    const repeatedEnd = await app.inject({ method: 'POST', url, headers });
+
+    expect(firstEnd.statusCode).toBe(200);
+    expect(repeatedEnd.statusCode).toBe(200);
+    expect((repeatedEnd.json() as Session).endedAt).toBe(firstEndedAt);
+    expect(getSessionHistory(session.id)).toMatchObject({
+      status: 'ended',
+      endedAt: firstEndedAt,
+    });
+    expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
+  });
+
   it('clears turn ownership when ending a session that has no active turn', async () => {
     const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
     const adminSession = created.json() as AdminSession;
@@ -803,9 +965,103 @@ describe('session lifecycle routes', () => {
     expect(startSpeakerTurn(session.id, speaker.id, new Date(Date.now() + 1_000).toISOString()).ok).toBe(true);
   });
 
-  it('removes admin history when the existing admin delete operation removes a session', async () => {
+  it('rejects invalid ended-session transitions and expired-session reactivation', async () => {
     const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
     const session = created.json() as AdminSession;
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+    const endedAt = (ended.json() as AdminSession).endedAt;
+
+    const invalidTransition = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'reconnecting' },
+    });
+    expect(invalidTransition.statusCode).toBe(409);
+    expect(invalidTransition.json()).toMatchObject({ code: 'INVALID_SESSION_TRANSITION' });
+    expect(adminSessions.get(session.id)?.status).toBe('ended');
+    expect(adminSessions.get(session.id)?.endedAt).toBe(endedAt);
+
+    const expiredSession = adminSessions.get(session.id)!;
+    expiredSession.expiresAt = new Date(Date.now() - 1_000).toISOString();
+    const expiredReactivation = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'live' },
+    });
+    expect(expiredReactivation.statusCode).toBe(409);
+    expect(expiredReactivation.json()).toMatchObject({ code: 'SESSION_EXPIRED' });
+    expect(expiredSession.status).toBe('ended');
+    expect(expiredSession.endedAt).toBe(endedAt);
+    expect(getSessionHistory(session.id)).toMatchObject({ status: 'ended', endedAt });
+  });
+
+  it('clears active turns when an admin moves a live session out of live status', async () => {
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const session = (await join((created.json() as AdminSession).joinCode, 'Organizer')).json() as AdminSession;
+    const organizer = session.participants[0]!;
+    expect(startSpeakerTurn(session.id, organizer.id).ok).toBe(true);
+
+    const response = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'reconnecting' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
+    expect(getSessionHistory(session.id)?.status).toBe('reconnecting');
+  });
+
+  it('updates participant roles and turn eligibility when an admin changes session mode', async () => {
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 2 });
+    const session = (await join((created.json() as AdminSession).joinCode, 'Organizer')).json() as AdminSession;
+    const joined = (await join(session.joinCode, 'Guest')).json() as AdminSession;
+    const guest = joined.participants[1]!;
+
+    const changedToTwoWay = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { mode: 'personal_two_way' },
+    });
+    expect(changedToTwoWay.statusCode).toBe(200);
+    expect(adminSessions.get(session.id)?.participants.map(participant => participant.role))
+      .toEqual(['organizer', 'speaker']);
+    expect(getSessionTurnState(session.id)?.nextParticipantId).toBe(session.participants[0]?.id);
+    expect(startSpeakerTurn(session.id, guest.id)).toMatchObject({
+      ok: false,
+      code: 'TURN_OUT_OF_ORDER',
+    });
+
+    const changedToAudience = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { mode: 'large_audience' },
+    });
+    expect(changedToAudience.statusCode).toBe(200);
+    expect(adminSessions.get(session.id)?.participants.map(participant => participant.role))
+      .toEqual(['organizer', 'attendee']);
+    expect(startSpeakerTurn(session.id, guest.id)).toMatchObject({
+      ok: false,
+      code: 'PARTICIPANT_CANNOT_SPEAK',
+    });
+    expect(getSessionHistory(session.id)?.participants.map(participant => participant.role))
+      .toEqual(['organizer', 'attendee']);
+  });
+
+  it('removes admin history when the existing admin delete operation removes a session', async () => {
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const session = (await join((created.json() as AdminSession).joinCode, 'Organizer')).json() as AdminSession;
+    expect(startSpeakerTurn(session.id, session.participants[0]!.id).ok).toBe(true);
     expect(getSessionHistory(session.id)).toBeDefined();
 
     const deleted = await app.inject({
@@ -816,6 +1072,7 @@ describe('session lifecycle routes', () => {
 
     expect(deleted.statusCode).toBe(204);
     expect(adminSessions.has(session.id)).toBe(false);
+    expect(sessionTurnStates.has(session.id)).toBe(false);
     expect(getSessionHistory(session.id)).toBeUndefined();
     expect(listSessionHistory()).toHaveLength(0);
   });
@@ -1166,7 +1423,7 @@ describe('session lifecycle routes', () => {
     expect(unknownCode.json()).toMatchObject({ code: 'SESSION_NOT_FOUND' });
   });
 
-  it('rejects joining expired and ended regular sessions', async () => {
+  it('rejects joining expired regular and admin sessions and ended sessions', async () => {
     const past = new Date(Date.now() - 60_000).toISOString();
     const baseSession: Session = {
       id: 'expired-session',
@@ -1181,12 +1438,33 @@ describe('session lifecycle routes', () => {
     const expired = await join(baseSession.joinCode, 'Guest');
     expect(expired.statusCode).toBe(410);
     expect(expired.json()).toMatchObject({ code: 'SESSION_EXPIRED' });
+    expect(sessions.get(baseSession.id)).toMatchObject({
+      status: 'ended',
+      endedAt: past,
+    });
+    expect(getSessionHistory(baseSession.id)).toMatchObject({
+      status: 'ended',
+      endedAt: past,
+    });
 
     const endedSession = { ...baseSession, id: 'ended-session', joinCode: 'END123', status: 'ended' as const, expiresAt: new Date(Date.now() + 60_000).toISOString() };
     sessions.set(endedSession.id, endedSession);
     const ended = await join(endedSession.joinCode, 'Guest');
     expect(ended.statusCode).toBe(410);
     expect(ended.json()).toMatchObject({ code: 'SESSION_ENDED' });
+
+    const adminCreated = await createAdminSession({ title: 'Expiring Town Hall', participantLimit: 25 });
+    const adminSession = adminSessions.get((adminCreated.json() as AdminSession).id)!;
+    adminSession.expiresAt = past;
+    const expiredAdmin = await join(adminSession.joinCode, 'Admin guest');
+    expect(expiredAdmin.statusCode).toBe(410);
+    expect(expiredAdmin.json()).toMatchObject({ code: 'SESSION_EXPIRED' });
+    expect(adminSession.status).toBe('ended');
+    expect(adminSession.endedAt).toBe(past);
+    expect(getSessionHistory(adminSession.id)).toMatchObject({
+      status: 'ended',
+      endedAt: past,
+    });
   });
 
   it('rejects a duplicate display-name and language pair without inflating the count', async () => {
@@ -1364,8 +1642,14 @@ describe('session lifecycle routes', () => {
       ok: false,
       code: 'SESSION_EXPIRED',
     });
-    expect(stored.status).toBe('live');
-    expect(getSessionTurnState(session.id)?.activeTurn?.participantId).toBe(participant.id);
+    expect(stored.status).toBe('ended');
+    expect(stored.endedAt).toBe(stored.expiresAt);
+    expect(getSessionTurnState(session.id)).toEqual({ activeTurn: null, nextParticipantId: null });
+    expect(getSessionHistory(session.id)).toMatchObject({
+      status: 'ended',
+      endedAt: stored.expiresAt,
+      participants: session.participants,
+    });
   });
 
   it('enforces sequential order after the current turn explicitly ends', async () => {

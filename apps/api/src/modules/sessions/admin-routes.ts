@@ -4,12 +4,16 @@ import {
   adminSessions,
   clearSessionTurnState,
   createUniqueJoinCode,
+  endSessionLifecycle,
+  expireSessionIfNeeded,
+  findSessionById,
   findSessionByJoinCode,
   recordSessionHistory,
   removeSessionHistory,
   removeSessionParticipant,
   resetSessionTurnState,
   sessions,
+  sessionTurnStates,
 } from './store.js';
 import { requireAdmin } from '../auth/routes.js';
 import { getSessionWebOrigin } from './routes.js';
@@ -31,6 +35,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
   // GET /api/admin/sessions – list all
   app.get('/api/admin/sessions', async (_request, reply) => {
     if (!requireAdmin(_request, reply)) return;
+    for (const session of adminSessions.values()) expireSessionIfNeeded(session);
     return reply.send(Array.from(adminSessions.values()));
   });
 
@@ -39,6 +44,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     if (!requireAdmin(request, reply)) return;
     const session = adminSessions.get(request.params.id);
     if (!session) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
+    expireSessionIfNeeded(session);
     return reply.send(session);
   });
 
@@ -96,6 +102,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     if (!requireAdmin(request, reply)) return;
     const session = adminSessions.get(request.params.id);
     if (!session) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
+    const expired = expireSessionIfNeeded(session);
     const body: unknown = request.body;
     if (!isRecord(body)) {
       return reply.code(400).send({ code: 'INVALID_SESSION_REQUEST', message: 'A valid session update is required' });
@@ -127,24 +134,73 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     if (session.participants.length > nextLimit) {
       return reply.code(409).send({ code: 'SESSION_CAPACITY_BELOW_CURRENT', message: 'Participant limit cannot be lower than the current participant count' });
     }
+    if (expired && status !== undefined && status !== 'ended') {
+      return reply.code(409).send({ code: 'SESSION_EXPIRED', message: 'Expired sessions cannot be reactivated' });
+    }
+    if (session.status === 'ended'
+      && status !== undefined
+      && status !== 'ended'
+      && status !== 'live') {
+      return reply.code(409).send({
+        code: 'INVALID_SESSION_TRANSITION',
+        message: 'Ended sessions may only be reactivated directly to live',
+      });
+    }
 
     if (title !== undefined) session.title = title;
     if (participantLimit !== undefined) session.participantLimit = participantLimit;
-    if (mode !== undefined) session.mode = mode;
+    const modeChanged = mode !== undefined && mode !== (session.mode ?? 'large_audience');
+    if (mode !== undefined) {
+      session.mode = mode;
+      if (modeChanged) {
+        for (const participant of session.participants) {
+          participant.role = participant.isHost
+            ? 'organizer'
+            : mode === 'personal_two_way' ? 'speaker' : 'attendee';
+        }
+      }
+    }
     if (status !== undefined) {
       const previousStatus = session.status;
       if (status === 'ended') {
-        if (previousStatus !== 'ended') session.endedAt = new Date().toISOString();
-        clearSessionTurnState(session.id);
-      } else if (previousStatus === 'ended') {
-        resetSessionTurnState(session);
+        endSessionLifecycle(session);
+      } else {
+        if (status !== previousStatus) {
+          if (status === 'live') resetSessionTurnState(session);
+          else clearSessionTurnState(session.id);
+        }
+        session.status = status;
       }
-      session.status = status;
+    }
+    if (modeChanged) {
+      if (session.status === 'live') resetSessionTurnState(session);
+      else clearSessionTurnState(session.id);
     }
     adminSessions.set(session.id, session);
     recordSessionHistory(session);
     return reply.send(session);
   });
+
+  app.post<{ Params: { sessionId: string } }>(
+    '/api/admin/sessions/:sessionId/end',
+    async (request, reply) => {
+      if (!requireAdmin(request, reply)) return;
+      const session = findSessionById(request.params.sessionId);
+      if (!session) {
+        return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
+      }
+
+      expireSessionIfNeeded(session);
+      endSessionLifecycle(session);
+      if ('title' in session) {
+        adminSessions.set(session.id, session);
+      } else {
+        sessions.set(session.id, session);
+      }
+      recordSessionHistory(session);
+      return reply.send(session);
+    },
+  );
 
   app.delete<{ Params: { sessionId: string; participantId: string } }>(
     '/api/admin/sessions/:sessionId/participants/:participantId',
@@ -173,6 +229,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
     }
     adminSessions.delete(request.params.id);
+    sessionTurnStates.delete(request.params.id);
     removeSessionHistory(request.params.id);
     return reply.code(204).send();
   });
@@ -189,12 +246,12 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       const session = findSessionByJoinCode(joinCode);
       if (!session) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
 
+      const expired = expireSessionIfNeeded(session);
+      if (expired) {
+        return reply.code(410).send({ code: 'SESSION_EXPIRED', message: 'Session has expired' });
+      }
       if (session.status === 'ended') {
         return reply.code(410).send({ code: 'SESSION_ENDED', message: 'Session has ended' });
-      }
-      const expiry = Date.parse(session.expiresAt);
-      if (!Number.isFinite(expiry) || expiry <= Date.now()) {
-        return reply.code(410).send({ code: 'SESSION_EXPIRED', message: 'Session has expired' });
       }
 
       const body: unknown = request.body;
