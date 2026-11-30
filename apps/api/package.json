@@ -7,10 +7,13 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/security/*.test.ts"
+    "test": "tsx --test src/**/*.test.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1181.0",
+    "@aws-sdk/lib-dynamodb": "^3.1181.0",
     "@fastify/cors": "^11.0.1",
+    "@fastify/multipart": "^10.1.9",
     "@fastify/rate-limit": "^11.3.0",
     "@fastify/websocket": "^11.0.2",
     "@voxora/contracts": "workspace:*",

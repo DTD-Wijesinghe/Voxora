@@ -11,4 +11,11 @@ coverage/
 .vscode/*
 !.vscode/extensions.json
 cdk.out/
+# Local application data and uploaded files
+.data/
+**/.data/
 
+# Temporary review files
+auth-routes-review.txt
+auth-store-review.txt
+storage-review.txt
