@@ -121,7 +121,8 @@ export type TurnOperationResult<Event> =
 export type ParticipantRemovalErrorCode =
   | 'SESSION_NOT_FOUND'
   | 'PARTICIPANT_NOT_IN_SESSION'
-  | 'HOST_CANNOT_BE_REMOVED';
+  | 'HOST_CANNOT_BE_REMOVED'
+  | 'HOST_DEPARTURE_POLICY_UNDEFINED';
 
 export type ParticipantRemovalResult =
   | { ok: true; event: ParticipantLeftEvent; state: SessionTurnState }
@@ -187,9 +188,11 @@ function nextSpeakerAfterRemoval(
   return remainingSpeakers[0]!.id;
 }
 
-export function removeSessionParticipant(
+function departSessionParticipant(
   sessionId: string,
   participantId: string,
+  reason: 'left' | 'removed',
+  hostErrorCode: 'HOST_CANNOT_BE_REMOVED' | 'HOST_DEPARTURE_POLICY_UNDEFINED',
 ): ParticipantRemovalResult {
   const session = findSessionById(sessionId);
   if (!session) {
@@ -207,7 +210,10 @@ export function removeSessionParticipant(
 
   const participant = session.participants[participantIndex]!;
   if (participant.isHost) {
-    return { ok: false, code: 'HOST_CANNOT_BE_REMOVED', message: 'The session host cannot be removed' };
+    const message = hostErrorCode === 'HOST_CANNOT_BE_REMOVED'
+      ? 'The session host cannot be removed'
+      : 'Session host departure behavior has not been defined';
+    return { ok: false, code: hostErrorCode, message };
   }
 
   const role = roleForParticipant(participant, session);
@@ -221,7 +227,7 @@ export function removeSessionParticipant(
     version: 1,
     sessionId,
     timestamp: new Date().toISOString(),
-    payload: { participantId, role, reason: 'removed' },
+    payload: { participantId, role, reason },
   };
 
   session.participants.splice(participantIndex, 1);
@@ -250,6 +256,23 @@ export function removeSessionParticipant(
   recordSessionHistory(session);
 
   return { ok: true, event, state: cloneTurnState(state) };
+}
+
+export function removeSessionParticipant(
+  sessionId: string,
+  participantId: string,
+): ParticipantRemovalResult {
+  return departSessionParticipant(sessionId, participantId, 'removed', 'HOST_CANNOT_BE_REMOVED');
+}
+
+/**
+ * Internal operation only; callers must authenticate participant identity separately.
+ */
+export function leaveSessionParticipant(
+  sessionId: string,
+  participantId: string,
+): ParticipantRemovalResult {
+  return departSessionParticipant(sessionId, participantId, 'left', 'HOST_DEPARTURE_POLICY_UNDEFINED');
 }
 
 function cloneTurnState(state: SessionTurnState): SessionTurnState {

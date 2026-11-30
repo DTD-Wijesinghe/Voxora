@@ -7,7 +7,10 @@ import {
   isValidVoxoraTimestamp,
   type CaptionFinalEvent,
   type CaptionInterimEvent,
+  type ParticipantJoinedEvent,
+  type ParticipantLeftEvent,
   type ParticipantRole,
+  type SessionEndedEvent,
   type TranslationCompletedEvent,
 } from '@voxora/contracts';
 import { findSessionById, getSessionParticipantContext } from './store.js';
@@ -20,6 +23,25 @@ export interface SessionCaptionMappingInput {
   language: string;
   text: string;
   timestamp: string;
+}
+
+export interface SessionParticipantMappingInput {
+  sessionId: string;
+  participantId: string;
+  role: ParticipantRole;
+  timestamp: string;
+}
+
+export interface SessionParticipantLeftMappingInput extends SessionParticipantMappingInput {
+  reason?: 'left' | 'removed' | 'disconnected';
+}
+
+export interface SessionEndedMappingInput {
+  sessionId: string;
+  timestamp: string;
+  endedByParticipantId: string | null;
+  endedByRole: ParticipantRole | null;
+  reason?: 'completed' | 'cancelled' | 'expired';
 }
 
 export interface SessionTranslationMappingInput {
@@ -42,6 +64,8 @@ export type SessionEventMappingErrorCode =
   | 'INVALID_PARTICIPANT_ROLE'
   | 'PARTICIPANT_ROLE_MISMATCH'
   | 'MISSING_CORRELATION_INFORMATION'
+  | 'SESSION_NOT_ENDED'
+  | 'INVALID_EVENT_REASON'
   | 'INVALID_TEXT'
   | 'INVALID_LANGUAGE'
   | 'INVALID_TIMESTAMP';
@@ -126,6 +150,108 @@ function validateCaptionInput(input: SessionCaptionMappingInput): SessionContext
   const fieldsResult = validateCaptionFields(input);
   if (!fieldsResult.ok) return fieldsResult;
   return contextResult;
+}
+
+export function createParticipantJoinedEvent(
+  input: SessionParticipantMappingInput,
+): SessionEventMappingResult<ParticipantJoinedEvent> {
+  const validation = validateSessionContext(input);
+  if (!validation.ok) return validation;
+
+  return {
+    ok: true,
+    event: {
+      event: 'participant.joined',
+      version: 1,
+      sessionId: input.sessionId,
+      timestamp: input.timestamp,
+      payload: {
+        participantId: input.participantId,
+        role: validation.context.role,
+        displayName: validation.context.participant.displayName,
+        targetLanguage: validation.context.participant.targetLanguage,
+      },
+    },
+  };
+}
+
+export function createParticipantLeftEvent(
+  input: SessionParticipantLeftMappingInput,
+): SessionEventMappingResult<ParticipantLeftEvent> {
+  const validation = validateSessionContext(input);
+  if (!validation.ok) return validation;
+  if (input.reason !== undefined
+    && !['left', 'removed', 'disconnected'].includes(input.reason)) {
+    return failure('INVALID_EVENT_REASON', 'Participant departure reason is not supported');
+  }
+
+  return {
+    ok: true,
+    event: {
+      event: 'participant.left',
+      version: 1,
+      sessionId: input.sessionId,
+      timestamp: input.timestamp,
+      payload: {
+        participantId: input.participantId,
+        role: validation.context.role,
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+      },
+    },
+  };
+}
+
+export function createSessionEndedEvent(
+  input: SessionEndedMappingInput,
+): SessionEventMappingResult<SessionEndedEvent> {
+  if (!isNonEmptyString(input.sessionId)) {
+    return failure('SESSION_NOT_FOUND', 'Session was not found');
+  }
+  const session = findSessionById(input.sessionId);
+  if (!session) return failure('SESSION_NOT_FOUND', 'Session was not found');
+  if (session.status !== 'ended') {
+    return failure('SESSION_NOT_ENDED', 'Session must be ended to map a session-ended event');
+  }
+  if (!isValidVoxoraTimestamp(input.timestamp)) {
+    return failure('INVALID_TIMESTAMP', 'Timestamp must be a valid ISO 8601 timestamp');
+  }
+  if (input.reason !== undefined
+    && !['completed', 'cancelled', 'expired'].includes(input.reason)) {
+    return failure('INVALID_EVENT_REASON', 'Session ending reason is not supported');
+  }
+
+  const hasNoActor = input.endedByParticipantId === null && input.endedByRole === null;
+  if (!hasNoActor) {
+    if (!isNonEmptyString(input.endedByParticipantId) || input.endedByRole === null) {
+      return failure('MISSING_CORRELATION_INFORMATION', 'Ending participant identity and role must be supplied together');
+    }
+    if (!isParticipantRole(input.endedByRole)) {
+      return failure('INVALID_PARTICIPANT_ROLE', 'Ending participant role is not supported');
+    }
+    const context = getSessionParticipantContext(input.sessionId, input.endedByParticipantId);
+    if (!context) {
+      return failure('PARTICIPANT_NOT_IN_SESSION', 'Ending participant does not belong to this session');
+    }
+    if (context.role !== input.endedByRole) {
+      return failure('PARTICIPANT_ROLE_MISMATCH', 'Ending role does not match the participant in this session');
+    }
+  }
+
+  return {
+    ok: true,
+    event: {
+      event: 'session.ended',
+      version: 1,
+      sessionId: input.sessionId,
+      timestamp: input.timestamp,
+      payload: {
+        lifecycle: 'ended',
+        endedByParticipantId: input.endedByParticipantId,
+        endedByRole: input.endedByRole,
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+      },
+    },
+  };
 }
 
 export function createCaptionInterimEvent(

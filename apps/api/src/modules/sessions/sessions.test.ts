@@ -7,6 +7,9 @@ import { registerSessionRoutes } from './routes.js';
 import {
   createCaptionFinalEvent,
   createCaptionInterimEvent,
+  createParticipantJoinedEvent,
+  createParticipantLeftEvent,
+  createSessionEndedEvent,
   createTranslationCompletedEvent,
 } from './session-event-mapping.js';
 import {
@@ -16,6 +19,7 @@ import {
   getSessionTurnState,
   getSessionHistory,
   listSessionHistory,
+  leaveSessionParticipant,
   recordSessionHistory,
   removeSessionParticipant,
   sessions,
@@ -126,6 +130,19 @@ describe('session lifecycle routes', () => {
     expect(adminSession.qrUrl).toBe(`https://voxora.test/join?code=${adminSession.joinCode}`);
   });
 
+  it('keeps generated join codes unique across regular and admin sessions', async () => {
+    const regularOne = await createSession();
+    const regularTwo = await createSession({ displayName: 'Host Two', targetLanguage: 'en' });
+    const admin = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const codes = [
+      regularOne.body.joinCode,
+      regularTwo.body.joinCode,
+      (admin.json() as AdminSession).joinCode,
+    ];
+
+    expect(new Set(codes).size).toBe(codes.length);
+  });
+
   it('keeps new session metadata optional for legacy session objects', () => {
     const legacySession: Session = {
       id: 'legacy-session',
@@ -171,6 +188,121 @@ describe('session lifecycle routes', () => {
       role: 'speaker',
     });
     expect(listSessionHistory()).toHaveLength(1);
+  });
+
+  it('maps participant joined and left events from current session membership', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[1]!;
+    const timestamp = new Date().toISOString();
+    const input = {
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'speaker' as const,
+      timestamp,
+    };
+
+    expect(createParticipantJoinedEvent(input)).toEqual({
+      ok: true,
+      event: {
+        event: 'participant.joined',
+        version: 1,
+        sessionId: session.id,
+        timestamp,
+        payload: {
+          participantId: participant.id,
+          role: 'speaker',
+          displayName: participant.displayName,
+          targetLanguage: participant.targetLanguage,
+        },
+      },
+    });
+    expect(createParticipantLeftEvent({ ...input, reason: 'left' })).toEqual({
+      ok: true,
+      event: {
+        event: 'participant.left',
+        version: 1,
+        sessionId: session.id,
+        timestamp,
+        payload: { participantId: participant.id, role: 'speaker', reason: 'left' },
+      },
+    });
+  });
+
+  it('validates participant event membership, roles, timestamps, and departure reasons', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[1]!;
+    const input = {
+      sessionId: session.id,
+      participantId: participant.id,
+      role: 'speaker' as const,
+      timestamp: new Date().toISOString(),
+    };
+
+    expect(createParticipantJoinedEvent({ ...input, participantId: 'unknown' })).toMatchObject({
+      ok: false,
+      error: { code: 'PARTICIPANT_NOT_IN_SESSION' },
+    });
+    expect(createParticipantJoinedEvent({ ...input, role: 'organizer' })).toMatchObject({
+      ok: false,
+      error: { code: 'PARTICIPANT_ROLE_MISMATCH' },
+    });
+    expect(createParticipantLeftEvent({ ...input, timestamp: 'invalid' })).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_TIMESTAMP' },
+    });
+    expect(createParticipantLeftEvent({ ...input, reason: 'unknown' as never })).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_EVENT_REASON' },
+    });
+  });
+
+  it('maps session-ended events only after an authorized lifecycle transition', async () => {
+    const regular = (await createSession()).body as unknown as Session;
+    expect(createSessionEndedEvent({
+      sessionId: regular.id,
+      timestamp: new Date().toISOString(),
+      endedByParticipantId: null,
+      endedByRole: null,
+    })).toMatchObject({ ok: false, error: { code: 'SESSION_NOT_ENDED' } });
+
+    const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
+    const joined = await join((created.json() as AdminSession).joinCode, 'Organizer');
+    const session = joined.json() as AdminSession;
+    const organizer = session.participants[0]!;
+    const ended = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/sessions/${session.id}`,
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { status: 'ended' },
+    });
+    const endedSession = ended.json() as AdminSession;
+
+    expect(createSessionEndedEvent({
+      sessionId: session.id,
+      timestamp: endedSession.endedAt!,
+      endedByParticipantId: organizer.id,
+      endedByRole: 'organizer',
+      reason: 'completed',
+    })).toMatchObject({
+      ok: true,
+      event: {
+        event: 'session.ended',
+        sessionId: session.id,
+        timestamp: endedSession.endedAt,
+        payload: {
+          lifecycle: 'ended',
+          endedByParticipantId: organizer.id,
+          endedByRole: 'organizer',
+          reason: 'completed',
+        },
+      },
+    });
+    expect(createSessionEndedEvent({
+      sessionId: session.id,
+      timestamp: endedSession.endedAt!,
+      endedByParticipantId: organizer.id,
+      endedByRole: 'speaker',
+    })).toMatchObject({ ok: false, error: { code: 'PARTICIPANT_ROLE_MISMATCH' } });
   });
 
   it('maps a live participant transcript to an interim caption without changing its text', async () => {
@@ -799,6 +931,71 @@ describe('session lifecycle routes', () => {
     expect(response.statusCode).toBe(401);
     expect(response.json()).toMatchObject({ code: 'UNAUTHORIZED' });
     expect(sessions.get(session.id)?.participants).toHaveLength(2);
+  });
+
+  it('does not treat a regular user token or participant ID as admin authorization', async () => {
+    const session = await createLiveSession();
+    const participant = session.participants[1]!;
+    const userToken = issueToken({
+      role: 'user',
+      email: 'session-user@example.test',
+      displayName: 'Session User',
+    }).token;
+
+    const response = await app.inject({
+      method: 'DELETE',
+      url: `/api/admin/sessions/${session.id}/participants/${participant.id}`,
+      headers: { authorization: `Bearer ${userToken}` },
+    });
+    revokeToken(userToken);
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(sessions.get(session.id)?.participants).toHaveLength(2);
+  });
+
+  it('supports internal non-host leave with scoped turn and history cleanup', async () => {
+    const session = await createLiveSession('Leaving');
+    const otherSession = await createLiveSession('Unchanged');
+    const host = session.participants[0]!;
+    const guest = session.participants[1]!;
+    const otherGuest = otherSession.participants[1]!;
+    expect(startSpeakerTurn(session.id, host.id).ok).toBe(true);
+    expect(endSpeakerTurn(session.id, host.id).ok).toBe(true);
+    expect(startSpeakerTurn(session.id, guest.id).ok).toBe(true);
+
+    const result = leaveSessionParticipant(session.id, guest.id);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.event.payload).toMatchObject({
+      participantId: guest.id,
+      role: 'speaker',
+      reason: 'left',
+    });
+    expect(result.state).toEqual({ activeTurn: null, nextParticipantId: host.id });
+    expect(sessions.get(session.id)?.participants.map(participant => participant.id)).toEqual([host.id]);
+    expect(sessions.get(otherSession.id)?.participants.map(participant => participant.id)).toContain(otherGuest.id);
+    expect(getSessionHistory(session.id)?.participants.map(participant => participant.id)).toEqual([host.id]);
+    expect(getSessionHistory(otherSession.id)?.participants.map(participant => participant.id)).toContain(otherGuest.id);
+    expect(startSpeakerTurn(session.id, host.id).ok).toBe(true);
+
+    expect(leaveSessionParticipant(session.id, guest.id)).toMatchObject({
+      ok: false,
+      code: 'PARTICIPANT_NOT_IN_SESSION',
+    });
+  });
+
+  it('keeps host departure blocked until its lifecycle policy is defined', async () => {
+    const session = await createLiveSession();
+    const host = session.participants[0]!;
+
+    expect(leaveSessionParticipant(session.id, host.id)).toMatchObject({
+      ok: false,
+      code: 'HOST_DEPARTURE_POLICY_UNDEFINED',
+    });
+    expect(sessions.get(session.id)?.participants).toHaveLength(2);
+    expect(getSessionHistory(session.id)?.participants).toHaveLength(2);
   });
 
   it('clears an active speaker turn and advances order when that speaker is removed', async () => {
