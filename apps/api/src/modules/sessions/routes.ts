@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { isSessionMode, type CreateSessionRequest, type Session } from '@voxora/contracts';
-import { adminSessions, createUniqueJoinCode, sessions } from './store.js';
+import { adminSessions, createUniqueJoinCode, recordSessionHistory, sessions } from './store.js';
 
 const DEFAULT_LARGE_AUDIENCE_LIMIT = 500;
 
@@ -40,6 +40,7 @@ export async function registerSessionRoutes(app: FastifyInstance): Promise<void>
       ? requestedLimit ?? 2
       : requestedLimit ?? DEFAULT_LARGE_AUDIENCE_LIMIT;
     const id = crypto.randomUUID();
+    const now = new Date();
     const session: Session = {
       id,
       joinCode: createUniqueJoinCode(),
@@ -51,11 +52,13 @@ export async function registerSessionRoutes(app: FastifyInstance): Promise<void>
         isHost: true,
         role: 'organizer',
       }],
-      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      createdAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
       mode,
       participantLimit,
     };
     sessions.set(id, session);
+    recordSessionHistory(session);
     return reply.code(201).send(session);
   });
 

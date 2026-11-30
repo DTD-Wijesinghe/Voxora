@@ -4,6 +4,7 @@ import {
   type Participant,
   type ParticipantRole,
   type Session,
+  type SessionHistoryEntry,
   type SpeakerTurnEndedEvent,
   type SpeakerTurnStartedEvent,
 } from '@voxora/contracts';
@@ -12,6 +13,80 @@ export type { CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionStatu
 
 export const sessions = new Map<string, Session>();
 export const adminSessions = new Map<string, AdminSession>();
+
+export interface SessionHistoryFilters {
+  status?: SessionHistoryEntry['status'];
+  sessionType?: SessionHistoryEntry['sessionType'];
+}
+
+const sessionHistory = new Map<string, SessionHistoryEntry>();
+
+function cloneSessionHistoryEntry(entry: SessionHistoryEntry): SessionHistoryEntry {
+  return {
+    ...entry,
+    participants: entry.participants.map(participant => ({ ...participant })),
+  };
+}
+
+/**
+ * Keeps process-local snapshots only; this history is lost on restart and is
+ * not a durable event log.
+ */
+export function recordSessionHistory(session: Session | AdminSession): void {
+  const previous = sessionHistory.get(session.id);
+  const isAdminSession = 'title' in session;
+  const createdAt = session.createdAt ?? previous?.createdAt;
+  const endedAt = session.endedAt ?? previous?.endedAt;
+  const entry: SessionHistoryEntry = {
+    sessionId: session.id,
+    sessionType: isAdminSession ? 'admin' : 'regular',
+    ...(isAdminSession ? { title: session.title } : {}),
+    status: session.status,
+    ...(session.mode === undefined ? {} : { mode: session.mode }),
+    ...(session.participantLimit === undefined ? {} : { participantLimit: session.participantLimit }),
+    ...(createdAt === undefined ? {} : { createdAt }),
+    ...(endedAt === undefined ? {} : { endedAt }),
+    expiresAt: session.expiresAt,
+    participants: session.participants.map(participant => ({ ...participant })),
+  };
+  sessionHistory.set(session.id, entry);
+}
+
+export function getSessionHistory(sessionId: string): SessionHistoryEntry | undefined {
+  const entry = sessionHistory.get(sessionId);
+  return entry ? cloneSessionHistoryEntry(entry) : undefined;
+}
+
+function createdAtOrder(entry: SessionHistoryEntry): number {
+  return entry.createdAt && isValidVoxoraTimestamp(entry.createdAt)
+    ? Date.parse(entry.createdAt)
+    : Number.NEGATIVE_INFINITY;
+}
+
+export function listSessionHistory(filters: SessionHistoryFilters = {}): SessionHistoryEntry[] {
+  return Array.from(sessionHistory.values())
+    .filter(entry =>
+      (filters.status === undefined || entry.status === filters.status)
+      && (filters.sessionType === undefined || entry.sessionType === filters.sessionType),
+    )
+    .sort((left, right) => {
+      const leftCreatedAt = createdAtOrder(left);
+      const rightCreatedAt = createdAtOrder(right);
+      if (leftCreatedAt !== rightCreatedAt) return leftCreatedAt > rightCreatedAt ? -1 : 1;
+      if (left.sessionId < right.sessionId) return -1;
+      if (left.sessionId > right.sessionId) return 1;
+      return 0;
+    })
+    .map(cloneSessionHistoryEntry);
+}
+
+export function removeSessionHistory(sessionId: string): void {
+  sessionHistory.delete(sessionId);
+}
+
+export function clearSessionHistory(): void {
+  sessionHistory.clear();
+}
 
 export interface ActiveSpeakerTurn {
   participantId: string;
@@ -44,7 +119,11 @@ export type TurnOperationResult<Event> =
 
 export const sessionTurnStates = new Map<string, SessionTurnState>();
 
-function findSessionById(sessionId: string): Session | AdminSession | undefined {
+export function clearSessionTurnState(sessionId: string): void {
+  sessionTurnStates.set(sessionId, { activeTurn: null, nextParticipantId: null });
+}
+
+export function findSessionById(sessionId: string): Session | AdminSession | undefined {
   return sessions.get(sessionId) ?? adminSessions.get(sessionId);
 }
 
@@ -52,6 +131,23 @@ function roleForParticipant(participant: Participant, session: Session | AdminSe
   if (participant.role) return participant.role;
   if (participant.isHost) return 'organizer';
   return session.mode === 'personal_two_way' ? 'speaker' : 'attendee';
+}
+
+export interface SessionParticipantContext {
+  session: Session | AdminSession;
+  participant: Participant;
+  role: ParticipantRole;
+}
+
+export function getSessionParticipantContext(
+  sessionId: string,
+  participantId: string,
+): SessionParticipantContext | undefined {
+  const session = findSessionById(sessionId);
+  if (!session) return undefined;
+  const participant = session.participants.find(candidate => candidate.id === participantId);
+  if (!participant) return undefined;
+  return { session, participant, role: roleForParticipant(participant, session) };
 }
 
 function speakingParticipants(session: Session | AdminSession): Participant[] {
