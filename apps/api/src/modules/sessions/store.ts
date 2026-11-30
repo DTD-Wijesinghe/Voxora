@@ -134,6 +134,39 @@ export function clearSessionTurnState(sessionId: string): void {
   sessionTurnStates.set(sessionId, { activeTurn: null, nextParticipantId: null });
 }
 
+export function endSessionLifecycle(session: Session | AdminSession, endedAt = new Date().toISOString()): void {
+  if (session.status !== 'ended') session.endedAt = endedAt;
+  session.status = 'ended';
+  clearSessionTurnState(session.id);
+}
+
+function persistSession(session: Session | AdminSession): void {
+  if ('title' in session) {
+    adminSessions.set(session.id, session);
+  } else {
+    sessions.set(session.id, session);
+  }
+}
+
+/**
+ * Expiration is enforced lazily at operation boundaries; there is no timer or
+ * background worker. Returns true whenever the expiry deadline has passed.
+ */
+export function expireSessionIfNeeded(session: Session | AdminSession, now = Date.now()): boolean {
+  const validExpiry = isValidVoxoraTimestamp(session.expiresAt);
+  const expiresAt = validExpiry ? Date.parse(session.expiresAt) : Number.NaN;
+  if (Number.isFinite(expiresAt) && expiresAt > now) return false;
+
+  if (session.status !== 'ended') {
+    endSessionLifecycle(session, validExpiry ? session.expiresAt : new Date(now).toISOString());
+  } else {
+    clearSessionTurnState(session.id);
+  }
+  persistSession(session);
+  recordSessionHistory(session);
+  return true;
+}
+
 export function findSessionById(sessionId: string): Session | AdminSession | undefined {
   return sessions.get(sessionId) ?? adminSessions.get(sessionId);
 }
@@ -198,6 +231,7 @@ function departSessionParticipant(
   if (!session) {
     return { ok: false, code: 'SESSION_NOT_FOUND', message: 'Session was not found' };
   }
+  expireSessionIfNeeded(session);
 
   const participantIndex = session.participants.findIndex(candidate => candidate.id === participantId);
   if (participantIndex < 0) {
@@ -292,12 +326,11 @@ function turnStateFor(session: Session | AdminSession): SessionTurnState {
 function validateTurnSession(
   session: Session | AdminSession,
 ): { ok: true } | { ok: false; code: 'SESSION_NOT_LIVE' | 'SESSION_EXPIRED'; message: string } {
+  if (expireSessionIfNeeded(session)) {
+    return { ok: false, code: 'SESSION_EXPIRED', message: 'Session has expired' };
+  }
   if (session.status !== 'live') {
     return { ok: false, code: 'SESSION_NOT_LIVE', message: 'Session must be live to manage speaking turns' };
-  }
-  const expiresAt = Date.parse(session.expiresAt);
-  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-    return { ok: false, code: 'SESSION_EXPIRED', message: 'Session has expired' };
   }
   return { ok: true };
 }
@@ -312,6 +345,7 @@ export function getSessionTurnState(sessionId: string): SessionTurnState | undef
     sessionTurnStates.delete(sessionId);
     return undefined;
   }
+  expireSessionIfNeeded(session);
   return cloneTurnState(turnStateFor(session));
 }
 

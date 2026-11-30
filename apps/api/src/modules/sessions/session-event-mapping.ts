@@ -13,7 +13,7 @@ import {
   type SessionEndedEvent,
   type TranslationCompletedEvent,
 } from '@voxora/contracts';
-import { findSessionById, getSessionParticipantContext } from './store.js';
+import { expireSessionIfNeeded, findSessionById, getSessionParticipantContext } from './store.js';
 
 export interface SessionCaptionMappingInput {
   sessionId: string;
@@ -102,6 +102,9 @@ function validateSessionContext(input: {
   if (!session) {
     return failure('SESSION_NOT_FOUND', 'Session was not found');
   }
+  if (expireSessionIfNeeded(session)) {
+    return failure('SESSION_EXPIRED', 'Session has expired');
+  }
 
   const context = isNonEmptyString(input.participantId)
     ? getSessionParticipantContext(input.sessionId, input.participantId)
@@ -112,9 +115,6 @@ function validateSessionContext(input: {
 
   if (session.status !== 'live') {
     return failure('SESSION_NOT_LIVE', 'Session must be live to map transcript events');
-  }
-  if (!isValidVoxoraTimestamp(session.expiresAt) || Date.parse(session.expiresAt) <= Date.now()) {
-    return failure('SESSION_EXPIRED', 'Session has expired');
   }
   if (!isParticipantRole(input.role) || !isParticipantRole(context.role)) {
     return failure('INVALID_PARTICIPANT_ROLE', 'Participant role is not supported');
@@ -207,11 +207,6 @@ export function createSessionEndedEvent(
   if (!isNonEmptyString(input.sessionId)) {
     return failure('SESSION_NOT_FOUND', 'Session was not found');
   }
-  const session = findSessionById(input.sessionId);
-  if (!session) return failure('SESSION_NOT_FOUND', 'Session was not found');
-  if (session.status !== 'ended') {
-    return failure('SESSION_NOT_ENDED', 'Session must be ended to map a session-ended event');
-  }
   if (!isValidVoxoraTimestamp(input.timestamp)) {
     return failure('INVALID_TIMESTAMP', 'Timestamp must be a valid ISO 8601 timestamp');
   }
@@ -221,21 +216,41 @@ export function createSessionEndedEvent(
   }
 
   const hasNoActor = input.endedByParticipantId === null && input.endedByRole === null;
+  let endedByParticipantId: string | null = null;
+  let endedByRole: ParticipantRole | null = null;
   if (!hasNoActor) {
-    if (!isNonEmptyString(input.endedByParticipantId) || input.endedByRole === null) {
+    if (!isNonEmptyString(input.endedByParticipantId)
+      || input.endedByRole === null
+      || input.endedByRole === undefined) {
       return failure('MISSING_CORRELATION_INFORMATION', 'Ending participant identity and role must be supplied together');
     }
     if (!isParticipantRole(input.endedByRole)) {
       return failure('INVALID_PARTICIPANT_ROLE', 'Ending participant role is not supported');
     }
-    const context = getSessionParticipantContext(input.sessionId, input.endedByParticipantId);
+    endedByParticipantId = input.endedByParticipantId;
+    endedByRole = input.endedByRole;
+  }
+
+  const session = findSessionById(input.sessionId);
+  if (!session) return failure('SESSION_NOT_FOUND', 'Session was not found');
+  const expired = session.endedAt !== undefined && session.endedAt === session.expiresAt;
+  if (endedByParticipantId !== null) {
+    const context = getSessionParticipantContext(input.sessionId, endedByParticipantId);
     if (!context) {
       return failure('PARTICIPANT_NOT_IN_SESSION', 'Ending participant does not belong to this session');
     }
-    if (context.role !== input.endedByRole) {
+    if (context.role !== endedByRole) {
       return failure('PARTICIPANT_ROLE_MISMATCH', 'Ending role does not match the participant in this session');
     }
   }
+
+  if (session.status !== 'ended') {
+    return failure('SESSION_NOT_ENDED', 'Session must be ended to map a session-ended event');
+  }
+  if (expired && input.reason !== undefined && input.reason !== 'expired') {
+    return failure('INVALID_EVENT_REASON', 'An expired session must use the expired reason');
+  }
+  const reason = input.reason ?? (expired ? 'expired' : undefined);
 
   return {
     ok: true,
@@ -246,9 +261,9 @@ export function createSessionEndedEvent(
       timestamp: input.timestamp,
       payload: {
         lifecycle: 'ended',
-        endedByParticipantId: input.endedByParticipantId,
-        endedByRole: input.endedByRole,
-        ...(input.reason === undefined ? {} : { reason: input.reason }),
+        endedByParticipantId,
+        endedByRole,
+        ...(reason === undefined ? {} : { reason }),
       },
     },
   };
