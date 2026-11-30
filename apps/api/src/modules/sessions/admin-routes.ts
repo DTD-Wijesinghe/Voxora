@@ -7,6 +7,7 @@ import {
   findSessionByJoinCode,
   recordSessionHistory,
   removeSessionHistory,
+  removeSessionParticipant,
   resetSessionTurnState,
   sessions,
 } from './store.js';
@@ -144,6 +145,26 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     recordSessionHistory(session);
     return reply.send(session);
   });
+
+  app.delete<{ Params: { sessionId: string; participantId: string } }>(
+    '/api/admin/sessions/:sessionId/participants/:participantId',
+    async (request, reply) => {
+      if (!requireAdmin(request, reply)) return;
+
+      const result = removeSessionParticipant(request.params.sessionId, request.params.participantId);
+      if (!result.ok) {
+        if (result.code === 'SESSION_NOT_FOUND') {
+          return reply.code(404).send({ code: result.code, message: result.message });
+        }
+        if (result.code === 'PARTICIPANT_NOT_IN_SESSION') {
+          return reply.code(404).send({ code: result.code, message: result.message });
+        }
+        return reply.code(409).send({ code: result.code, message: result.message });
+      }
+
+      return reply.send({ event: result.event });
+    },
+  );
 
   // DELETE /api/admin/sessions/:id – delete
   app.delete<{ Params: { id: string } }>('/api/admin/sessions/:id', async (request, reply) => {

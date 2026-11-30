@@ -2,6 +2,7 @@ import {
   isValidVoxoraTimestamp,
   type AdminSession,
   type Participant,
+  type ParticipantLeftEvent,
   type ParticipantRole,
   type Session,
   type SessionHistoryEntry,
@@ -117,6 +118,15 @@ export type TurnOperationResult<Event> =
   | { ok: true; event: Event; state: SessionTurnState }
   | { ok: false; code: TurnOperationErrorCode; message: string };
 
+export type ParticipantRemovalErrorCode =
+  | 'SESSION_NOT_FOUND'
+  | 'PARTICIPANT_NOT_IN_SESSION'
+  | 'HOST_CANNOT_BE_REMOVED';
+
+export type ParticipantRemovalResult =
+  | { ok: true; event: ParticipantLeftEvent; state: SessionTurnState }
+  | { ok: false; code: ParticipantRemovalErrorCode; message: string };
+
 export const sessionTurnStates = new Map<string, SessionTurnState>();
 
 export function clearSessionTurnState(sessionId: string): void {
@@ -159,6 +169,87 @@ export function resetSessionTurnState(session: Session | AdminSession): void {
     activeTurn: null,
     nextParticipantId: speakingParticipants(session)[0]?.id ?? null,
   });
+}
+
+function nextSpeakerAfterRemoval(
+  speakersBeforeRemoval: Participant[],
+  removedParticipantId: string,
+  remainingSpeakers: Participant[],
+): string | null {
+  if (remainingSpeakers.length === 0) return null;
+  const removedIndex = speakersBeforeRemoval.findIndex(participant => participant.id === removedParticipantId);
+  if (removedIndex < 0) return remainingSpeakers[0]!.id;
+
+  for (let offset = 1; offset < speakersBeforeRemoval.length; offset += 1) {
+    const candidate = speakersBeforeRemoval[(removedIndex + offset) % speakersBeforeRemoval.length]!;
+    if (remainingSpeakers.some(participant => participant.id === candidate.id)) return candidate.id;
+  }
+  return remainingSpeakers[0]!.id;
+}
+
+export function removeSessionParticipant(
+  sessionId: string,
+  participantId: string,
+): ParticipantRemovalResult {
+  const session = findSessionById(sessionId);
+  if (!session) {
+    return { ok: false, code: 'SESSION_NOT_FOUND', message: 'Session was not found' };
+  }
+
+  const participantIndex = session.participants.findIndex(candidate => candidate.id === participantId);
+  if (participantIndex < 0) {
+    return {
+      ok: false,
+      code: 'PARTICIPANT_NOT_IN_SESSION',
+      message: 'Participant does not belong to this session',
+    };
+  }
+
+  const participant = session.participants[participantIndex]!;
+  if (participant.isHost) {
+    return { ok: false, code: 'HOST_CANNOT_BE_REMOVED', message: 'The session host cannot be removed' };
+  }
+
+  const role = roleForParticipant(participant, session);
+  const speakersBeforeRemoval = speakingParticipants(session);
+  const currentTurnState = cloneTurnState(sessionTurnStates.get(sessionId) ?? {
+    activeTurn: null,
+    nextParticipantId: speakersBeforeRemoval[0]?.id ?? null,
+  });
+  const event: ParticipantLeftEvent = {
+    event: 'participant.left',
+    version: 1,
+    sessionId,
+    timestamp: new Date().toISOString(),
+    payload: { participantId, role, reason: 'removed' },
+  };
+
+  session.participants.splice(participantIndex, 1);
+  const remainingSpeakers = speakingParticipants(session);
+  const remainingSpeakerIds = new Set(remainingSpeakers.map(speaker => speaker.id));
+  const activeTurnWasRemoved = currentTurnState.activeTurn?.participantId === participantId;
+  const activeTurn = currentTurnState.activeTurn
+    && remainingSpeakerIds.has(currentTurnState.activeTurn.participantId)
+    ? currentTurnState.activeTurn
+    : null;
+  let nextParticipantId = currentTurnState.nextParticipantId;
+
+  if (activeTurnWasRemoved || nextParticipantId === participantId) {
+    nextParticipantId = nextSpeakerAfterRemoval(speakersBeforeRemoval, participantId, remainingSpeakers);
+  } else if (nextParticipantId !== null && !remainingSpeakerIds.has(nextParticipantId)) {
+    nextParticipantId = remainingSpeakers[0]?.id ?? null;
+  }
+
+  const state = { activeTurn, nextParticipantId };
+  sessionTurnStates.set(sessionId, state);
+  if ('title' in session) {
+    adminSessions.set(sessionId, session);
+  } else {
+    sessions.set(sessionId, session);
+  }
+  recordSessionHistory(session);
+
+  return { ok: true, event, state: cloneTurnState(state) };
 }
 
 function cloneTurnState(state: SessionTurnState): SessionTurnState {
