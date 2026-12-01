@@ -1,4 +1,3 @@
-
 import type { FastifyInstance } from 'fastify';
 
 import {
@@ -7,17 +6,21 @@ import {
 
 import {
   saveUploadedFile,
+  deleteStoredFile,
+  getStoredFile,
 } from '../../storage/file-storage.js';
 
 import {
   appendAudit,
+  saveFileMetadata,
+  getFileMetadata,
 } from '../../storage/persistent-store.js';
 
 import {
   MAX_FILE_SIZE,
 } from '../../security/validation.js';
 
-// Extract the authentication token from the request.
+// Extract the authentication token.
 function getBearerToken(
   authorization: string | undefined,
 ): string | undefined {
@@ -32,9 +35,12 @@ export async function registerUploadRoutes(
   app: FastifyInstance,
 ): Promise<void> {
 
+  // ==========================================
+  // FILE UPLOAD
+  // ==========================================
+
   app.post('/api/uploads', async (request, reply) => {
 
-    // 1. Check authentication.
     const token = getBearerToken(
       request.headers.authorization,
     );
@@ -48,7 +54,6 @@ export async function registerUploadRoutes(
       });
     }
 
-    // 2. Check user role.
     if (
       user.role !== 'organizer' &&
       user.role !== 'admin'
@@ -59,7 +64,6 @@ export async function registerUploadRoutes(
       });
     }
 
-    // 3. Receive the uploaded file.
     try {
       const file = await request.file({
         limits: {
@@ -76,7 +80,6 @@ export async function registerUploadRoutes(
         });
       }
 
-      // 4. Read the uploaded file.
       const fileBuffer = await file.toBuffer();
 
       if (file.file.truncated) {
@@ -86,14 +89,34 @@ export async function registerUploadRoutes(
         });
       }
 
-      // 5. Validate and save the file.
       const savedFile = await saveUploadedFile(
         file.filename,
         file.mimetype,
         fileBuffer,
       );
 
-      // 6. Record the upload in the audit log.
+      try {
+        saveFileMetadata({
+          id: savedFile.id,
+          originalName: savedFile.originalName,
+          storageName: savedFile.storageName,
+          mimeType: savedFile.mimeType,
+          size: savedFile.size,
+          uploadedBy: user.email,
+        });
+      } catch (metadataError) {
+        try {
+          await deleteStoredFile(savedFile.storageName);
+        } catch (cleanupError) {
+          request.log.error(
+            { err: cleanupError },
+            'Failed to clean up uploaded file',
+          );
+        }
+
+        throw metadataError;
+      }
+
       appendAudit({
         action: 'FILE_UPLOADED',
         email: user.email,
@@ -105,7 +128,6 @@ export async function registerUploadRoutes(
         },
       });
 
-      // 7. Return file information.
       return reply.code(201).send({
         message: 'File uploaded successfully.',
         file: {
@@ -119,7 +141,6 @@ export async function registerUploadRoutes(
 
     } catch (error) {
 
-      // Handle oversized files.
       if (
         error instanceof Error &&
         (
@@ -133,7 +154,6 @@ export async function registerUploadRoutes(
         });
       }
 
-      // Handle invalid files.
       if (
         error instanceof Error &&
         error.message.startsWith('INVALID')
@@ -144,7 +164,6 @@ export async function registerUploadRoutes(
         });
       }
 
-      // Log unexpected errors without exposing internal details.
       request.log.error(
         { err: error },
         'File upload failed',
@@ -155,4 +174,91 @@ export async function registerUploadRoutes(
       });
     }
   });
+
+  // ==========================================
+  // PROTECTED FILE DOWNLOAD
+  // ==========================================
+
+  app.get<{ Params: { fileId: string } }>(
+    '/api/uploads/:fileId/download',
+    async (request, reply) => {
+
+      // 1. Authenticate the user.
+      const token = getBearerToken(
+        request.headers.authorization,
+      );
+
+      const user = getUserFromToken(token);
+
+      if (!user) {
+        return reply.code(401).send({
+          error: 'Unauthorized',
+          message: 'Please log in to download files.',
+        });
+      }
+
+      try {
+        // 2. Find the file metadata.
+        const metadata = getFileMetadata(
+          request.params.fileId,
+        );
+
+        if (!metadata) {
+          return reply.code(404).send({
+            error: 'File not found.',
+          });
+        }
+
+        // 3. Check file ownership or administrator access.
+        if (
+          user.role !== 'admin' &&
+          metadata.uploadedBy !== user.email
+        ) {
+          return reply.code(404).send({
+            error: 'File not found.',
+          });
+        }
+
+        // 4. Retrieve the physical file.
+        const fileBuffer = await getStoredFile(
+          metadata.storageName,
+        );
+
+        // 5. Record the download.
+        appendAudit({
+          action: 'FILE_DOWNLOADED',
+          email: user.email,
+          metadata: {
+            fileId: metadata.id,
+            fileName: metadata.originalName,
+          },
+        });
+
+        // 6. Prepare a safe download filename.
+        const safeFilename = metadata.originalName
+          .replace(/["\\\r\n]/g, '_');
+
+        // 7. Return the file.
+        return reply
+          .header('Content-Type', metadata.mimeType)
+          .header(
+            'Content-Disposition',
+            `attachment; filename="${safeFilename}"`,
+          )
+          .header('X-Content-Type-Options', 'nosniff')
+          .header('Cache-Control', 'private, no-store')
+          .send(fileBuffer);
+
+      } catch (error) {
+        request.log.error(
+          { err: error },
+          'File download failed',
+        );
+
+        return reply.code(500).send({
+          error: 'File download failed.',
+        });
+      }
+    },
+  );
 }

@@ -1,4 +1,3 @@
-
 import {
   mkdir,
   readFile,
@@ -41,6 +40,12 @@ export async function saveUploadedFile(
   fileBuffer: Buffer,
 ): Promise<StoredFile> {
 
+  // Step 1: Check file size first.
+  if (fileBuffer.length > MAX_FILE_SIZE) {
+    throw new Error('FILE_TOO_LARGE');
+  }
+
+  // Step 2: Validate file name, extension, MIME type and other rules.
   if (
     !isValidFile(
       originalName,
@@ -51,19 +56,18 @@ export async function saveUploadedFile(
     throw new Error('INVALID_FILE');
   }
 
-  if (fileBuffer.length > MAX_FILE_SIZE) {
-    throw new Error('FILE_TOO_LARGE');
-  }
-
+  // Step 3: Verify the actual file signature.
   if (!hasValidFileSignature(originalName, fileBuffer)) {
     throw new Error('INVALID_FILE_SIGNATURE');
   }
 
+  // Step 4: Create the storage directory.
   await mkdir(STORAGE_DIRECTORY, {
     recursive: true,
     mode: 0o700,
   });
 
+  // Step 5: Generate a random storage filename.
   const fileId = randomUUID();
   const extension = extname(originalName).toLowerCase();
 
@@ -74,11 +78,13 @@ export async function saveUploadedFile(
     storageName,
   );
 
+  // Step 6: Save the file securely.
   await writeFile(filePath, fileBuffer, {
     flag: 'wx',
     mode: 0o600,
   });
 
+  // Step 7: Return file information.
   return {
     id: fileId,
     originalName: basename(originalName),
@@ -93,6 +99,7 @@ export async function getStoredFile(
   storageName: string,
 ): Promise<Buffer> {
 
+  // Validate the storage filename.
   if (
     !/^[0-9a-f-]{36}\.(pdf|docx)$/i.test(storageName)
   ) {
@@ -106,8 +113,11 @@ export async function getStoredFile(
 
   const expectedDirectory = resolve(STORAGE_DIRECTORY);
 
-  if (!filePath.startsWith(`${expectedDirectory}\\`) &&
-      !filePath.startsWith(`${expectedDirectory}/`)) {
+  // Prevent access outside the storage directory.
+  if (
+    !filePath.startsWith(`${expectedDirectory}\\`) &&
+    !filePath.startsWith(`${expectedDirectory}/`)
+  ) {
     throw new Error('INVALID_FILE_PATH');
   }
 
@@ -118,6 +128,7 @@ export async function deleteStoredFile(
   storageName: string,
 ): Promise<void> {
 
+  // Validate the storage filename.
   if (
     !/^[0-9a-f-]{36}\.(pdf|docx)$/i.test(storageName)
   ) {

@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 
+import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 
 export interface AuditEntry {
@@ -17,6 +18,17 @@ export interface AuditEntry {
   email?: string;
   sessionId?: string;
   metadata?: Record<string, string | number | boolean>;
+}
+
+export interface FileMetadata {
+  id: string;
+  originalName: string;
+  storageName: string;
+  mimeType: string;
+  size: number;
+  uploadedBy: string;
+  uploadedAt: string;
+  sessionId?: string;
 }
 
 const dataDirectory =
@@ -79,6 +91,43 @@ export function writePersistent<T>(fileName: string, value: T): void {
   }
 }
 
+// Save metadata for an uploaded file.
+export function saveFileMetadata(
+  metadata: Omit<FileMetadata, 'uploadedAt'>,
+): FileMetadata {
+  const files = readPersistent<FileMetadata[]>('files.json', []);
+
+  const record: FileMetadata = {
+    ...metadata,
+    uploadedAt: new Date().toISOString(),
+  };
+
+  files.push(record);
+
+  writePersistent('files.json', files);
+
+  return record;
+}
+
+// Find file metadata using its ID.
+export function getFileMetadata(
+  fileId: string,
+): FileMetadata | undefined {
+  const files = readPersistent<FileMetadata[]>('files.json', []);
+
+  return files.find((file) => file.id === fileId);
+}
+
+// Remove file metadata.
+export function deleteFileMetadata(fileId: string): void {
+  const files = readPersistent<FileMetadata[]>('files.json', []);
+
+  writePersistent(
+    'files.json',
+    files.filter((file) => file.id !== fileId),
+  );
+}
+
 export function appendAudit(
   entry: Omit<AuditEntry, 'id' | 'timestamp'>,
 ): void {
@@ -86,7 +135,7 @@ export function appendAudit(
 
   current.push({
     ...entry,
-    id: crypto.randomUUID(),
+    id: randomUUID(),
     timestamp: new Date().toISOString(),
   });
 
