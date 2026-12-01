@@ -148,3 +148,50 @@ body { background: #0b1724; }
 @media (max-width: 600px) {
   .audio-control { grid-template-columns: minmax(0, 1fr); }
 }
+.session-ended-screen { min-height: 100vh; padding: 28px 20px; display: grid; place-items: center; background: radial-gradient(circle at 50% 0, rgba(245, 173, 47, .12), transparent 28rem), #0b1724; }
+.session-ended-card { width: min(100%, 560px); padding: clamp(24px, 6vw, 48px); display: grid; justify-items: center; gap: 16px; border: 1px solid #294157; border-radius: 22px; background: #122235; box-shadow: 0 24px 70px rgba(0, 0, 0, .28); text-align: center; }
+.session-ended-mark { width: 52px; height: 52px; display: grid; place-items: center; border-radius: 50%; color: #172033; background: #f5ad2f; font-size: 24px; font-weight: 700; }
+.session-ended-card h1 { color: #f8fafc; font-size: clamp(26px, 5vw, 38px); line-height: 1.15; }
+.session-ended-title { color: #f5ad2f; font-size: 16px; font-weight: 700; overflow-wrap: anywhere; }
+.session-ended-message { color: #b6c3d0; font-size: 14px; line-height: 1.5; }
+.session-ended-card .button:focus-visible { outline: 3px solid #f5ad2f; outline-offset: 4px; }
+.transcript-downloads { min-width: 0; width: 100%; padding: 14px; border: 1px solid #294157; border-radius: 12px; background: #0f1d2d; text-align: left; }
+.transcript-downloads h3 { margin: 0 0 10px; color: #e7eef4; font-size: 12px; }
+.transcript-downloads__actions { display: flex; flex-wrap: wrap; gap: 12px; }
+.transcript-download-option { min-width: 0; flex: 1 1 160px; display: grid; align-content: start; gap: 7px; }
+.transcript-download-option .button { min-height: 40px; }
+.transcript-download-option .button:focus-visible { outline: 3px solid #f5ad2f; outline-offset: 3px; }
+.transcript-download-option__feedback, .transcript-downloads__unavailable { color: #9eafbe; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.transcript-download-option__feedback[role="alert"] { color: #ff9a8f; }
+.transcript-downloads__unavailable { margin: 0; }
+.session-ended-card .transcript-downloads { text-align: left; }
+@media (max-width: 600px) {
+  .transcript-downloads { padding: 12px; }
+  .transcript-downloads__actions { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .transcript-download-option { grid-template-columns: minmax(0, 1fr); }
+  .transcript-download-option .button { width: 100%; }
+}
+.qa-upload { min-width: 0; padding: 18px; display: grid; gap: 12px; border: 1px solid #294157; border-radius: 14px; background: #122235; }
+.qa-upload__header h2 { margin-top: 5px; color: #f8fafc; font-size: 17px; }
+.qa-upload__file-label { width: fit-content; min-height: 42px; padding: 10px 14px; display: inline-flex; align-items: center; border: 1px solid #385066; border-radius: 9px; color: #f8fafc; background: #172f42; font-size: 12px; font-weight: 700; cursor: pointer; }
+.qa-upload__file-label:focus-within, .qa-upload__file-input:focus-visible { outline: 3px solid #f5ad2f; outline-offset: 3px; }
+.qa-upload__file-input { display: block; width: 100%; min-width: 0; color: #b6c3d0; font-size: 12px; }
+.qa-upload__file-input::file-selector-button { min-height: 40px; margin-right: 10px; padding: 8px 12px; border: 1px solid #385066; border-radius: 8px; color: #f8fafc; background: #172f42; cursor: pointer; }
+.qa-upload__file-input:disabled { cursor: not-allowed; opacity: .6; }
+.qa-upload__help, .qa-upload__restrictions, .qa-upload__security-note, .qa-upload__selected-file p, .qa-upload__unavailable, .qa-upload__feedback { color: #9eafbe; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.qa-upload__selected-file { min-width: 0; padding: 12px; display: grid; gap: 5px; border: 1px solid #294157; border-radius: 9px; background: #0f1d2d; }
+.qa-upload__selected-file p strong { color: #e7eef4; }
+.qa-upload__selected-file p span { overflow-wrap: anywhere; }
+.qa-upload__selected-file .button { width: fit-content; margin-top: 4px; }
+.qa-upload__actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.qa-upload__actions .button:focus-visible, .qa-upload__selected-file .button:focus-visible { outline: 3px solid #f5ad2f; outline-offset: 3px; }
+.qa-upload__progress { display: grid; gap: 6px; color: #b6c3d0; font-size: 11px; }
+.qa-upload__progress progress { width: 100%; height: 8px; accent-color: #f5ad2f; }
+.qa-upload__feedback[role="alert"] { color: #ff9a8f; }
+.qa-upload__feedback[role="status"] { color: #72d0ae; }
+.qa-upload__security-note { padding-top: 9px; border-top: 1px solid #294157; }
+@media (max-width: 600px) {
+  .qa-upload { padding: 14px; }
+  .qa-upload__file-label, .qa-upload__actions .button { width: 100%; justify-content: center; }
+  .qa-upload__selected-file .button { width: 100%; }
+}

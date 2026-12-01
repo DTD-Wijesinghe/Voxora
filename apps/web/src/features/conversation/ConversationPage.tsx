@@ -1,8 +1,11 @@
 import { useState } from 'react';
-import type { Session } from '@voxora/contracts';
+import type { Session, SessionEndedEvent } from '@voxora/contracts';
 import type { AudioControlBinding } from '../../components/AudioToggleControl';
 import { BrandMark } from '../../components/BrandMark';
+import type { QaFileUploadProps } from '../../components/QaFileUpload';
+import { SessionEndedScreen } from '../../components/SessionEndedScreen';
 import { SessionStatus } from '../../components/SessionStatus';
+import type { TranscriptDownloadOptions } from '../../components/TranscriptDownloadButtons';
 import { updateLanguage } from '../../lib/api';
 import type { Caption, UiSessionStatus } from '../../types';
 import {
@@ -14,6 +17,10 @@ import {
 interface ConversationPageProps {
   session: Session;
   onLeave: () => void;
+  sessionTitle?: string;
+  sessionEndedEvent?: SessionEndedEvent | null;
+  transcriptDownloads?: TranscriptDownloadOptions;
+  qaUpload?: QaFileUploadProps;
   audioControls?: {
     microphone?: AudioControlBinding;
     speaker?: AudioControlBinding;
@@ -28,15 +35,39 @@ function isConversationPreviewRole(value: string): value is ConversationPreviewR
 
 const noCaptions: Caption[] = [];
 
-export function ConversationPage({ session, onLeave, audioControls }: ConversationPageProps) {
+export function ConversationPage({
+  session,
+  onLeave,
+  sessionTitle,
+  sessionEndedEvent,
+  transcriptDownloads,
+  qaUpload,
+  audioControls,
+}: ConversationPageProps) {
   const [status, setStatus] = useState<UiSessionStatus>('live');
   const [language, setLanguage] = useState(session.participants[0]?.targetLanguage ?? 'en');
   const [previewRole, setPreviewRole] = useState<ConversationPreviewRole>('speaker');
   const activeAudioControls = import.meta.env.DEV ? undefined : audioControls;
+  const activeQaUpload = import.meta.env.DEV ? undefined : qaUpload;
+  const sessionEnded = session.status === 'ended' || (
+    sessionEndedEvent?.event === 'session.ended' &&
+    sessionEndedEvent.sessionId === session.id &&
+    sessionEndedEvent.payload.lifecycle === 'ended'
+  );
 
   async function handleLanguageChange(nextLanguage: string) {
     setLanguage(nextLanguage);
     await updateLanguage(session.id, nextLanguage);
+  }
+
+  if (sessionEnded) {
+    return (
+      <SessionEndedScreen
+        sessionTitle={sessionTitle}
+        onReturnHome={onLeave}
+        transcriptDownloads={transcriptDownloads}
+      />
+    );
   }
 
   return (
@@ -102,6 +133,8 @@ export function ConversationPage({ session, onLeave, audioControls }: Conversati
           captions={noCaptions}
           language={language}
           onLanguageChange={handleLanguageChange}
+          transcriptDownloads={transcriptDownloads}
+          qaUpload={activeQaUpload}
         />
       ) : import.meta.env.DEV && previewRole === 'attendee' ? (
         <AttendeeConversationView
@@ -110,6 +143,8 @@ export function ConversationPage({ session, onLeave, audioControls }: Conversati
           language={language}
           onLanguageChange={handleLanguageChange}
           status={status}
+          transcriptDownloads={transcriptDownloads}
+          qaUpload={activeQaUpload}
         />
       ) : (
         <SpeakerConversationView
@@ -118,6 +153,8 @@ export function ConversationPage({ session, onLeave, audioControls }: Conversati
           language={language}
           onLanguageChange={handleLanguageChange}
           status={status}
+          transcriptDownloads={transcriptDownloads}
+          qaUpload={activeQaUpload}
           microphoneControl={activeAudioControls?.microphone}
           speakerControl={activeAudioControls?.speaker}
         />
