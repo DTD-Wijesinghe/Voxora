@@ -7,6 +7,7 @@ import { ConversationPage } from './features/conversation/ConversationPage';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { LoginPage } from './pages/LoginPage';
 import { UserDashboard } from './pages/UserDashboard';
+import { ThemeToggle } from './components/ThemeToggle';
 import { logout, type AuthSession } from './lib/api';
 import type { AppPage } from './types';
 import './styles.css';
@@ -20,15 +21,17 @@ const initialPage: AppPage = window.location.pathname === '/admin'
     ? 'join'
     : 'home';
 
-function App() {
+function RoutedApp() {
   const [page, setPage] = useState<AppPage>(initialPage);
   const [session, setSession] = useState<Session | null>(null);
+  const [conversationRole, setConversationRole] = useState<'organizer' | 'attendee' | null>(null);
   const [auth, setAuth] = useState<AuthSession | null>(null);
 
   function signOut() {
     if (auth) void logout(auth.token).catch(() => undefined);
     setAuth(null);
     setSession(null);
+    setConversationRole(null);
     setPage('home');
   }
 
@@ -37,7 +40,7 @@ function App() {
   }
 
   if (page === 'admin' && auth?.user.role === 'admin') {
-    return <AdminDashboard authToken={auth.token} onBack={() => setPage('home')} onLogout={signOut} />;
+    return <AdminDashboard authToken={auth.token} onBack={() => setPage('home')} onLogout={signOut} onOpenSession={(adminSession) => { setSession(adminSession); setConversationRole('organizer'); setPage('conversation'); }} />;
   }
 
   if (page === 'user' && auth?.user.role === 'user') {
@@ -45,11 +48,11 @@ function App() {
   }
 
   if (page === 'join') {
-    return <JoinSessionPage prefillCode={initialCode} onBack={() => setPage('home')} onJoined={(nextSession) => { setSession(nextSession); setPage('conversation'); }} />;
+    return <JoinSessionPage prefillCode={initialCode} onBack={() => setPage('home')} onJoined={(nextSession) => { setSession(nextSession); setConversationRole('attendee'); setPage('conversation'); }} />;
   }
 
   if (page === 'conversation' && session) {
-    return <ConversationPage session={session} onLeave={() => { setSession(null); setPage('home'); }} />;
+    return <ConversationPage session={session} role={conversationRole ?? 'attendee'} onLeave={() => { const wasOrganizer = conversationRole === 'organizer'; setSession(null); setConversationRole(null); setPage(wasOrganizer ? 'admin' : 'home'); }} />;
   }
 
   return (
@@ -57,6 +60,10 @@ function App() {
       <HomePage onJoin={() => setPage('join')} onLogin={() => setPage('login')} />
     </>
   );
+}
+
+function App() {
+  return <><RoutedApp /><ThemeToggle /></>;
 }
 
 createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);

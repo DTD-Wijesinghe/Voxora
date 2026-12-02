@@ -14,11 +14,19 @@ import {
   isProposedAudioHandshakeAck,
 } from './audio-session-protocol-v1';
 
+// Keep the gate sensitive enough for quiet speakers while requiring a short
+// silence tail before ending a Gemini turn. Each chunk is 100 ms at 16 kHz.
+const SPEECH_RMS_THRESHOLD = 0.008;
+const SILENCE_TAIL_CHUNKS = 2;
+const MAX_TRANSPORT_RECONNECTS = 4;
+const TRANSPORT_RECONNECT_DELAY_MS = 750;
+
 export type AudioSessionState =
   | 'IDLE'
   | 'CONNECTING'
   | 'AUTHENTICATING'
   | 'CAPTURING'
+  | 'LISTENING'
   | 'MIC_MUTED'
   | 'SPEAKER_MUTED'
   | 'STOPPED'
@@ -43,9 +51,12 @@ export interface AudioSessionControllerOptions {
   isHandshakeComplete?: (message: AudioTransportMessage) => boolean;
   microphone?: MicrophoneManager;
   playback: Omit<ConstructorParameters<typeof TranslatedAudioPlayback>[0], 'onStateChange' | 'onError'>;
+  playbackEnabled?: boolean;
+  captureEnabled?: boolean;
   webSocketFactory?: WebSocketFactory;
   onStateChange?: (diagnostics: AudioSessionDiagnostics) => void;
   onError?: (error: Error) => void;
+  onTranscript?: (transcript: { direction: 'source' | 'translated'; text: string; final: boolean }) => void;
 }
 
 export class AudioSessionController {
@@ -57,6 +68,9 @@ export class AudioSessionController {
   private readonly isHandshakeComplete: (message: AudioTransportMessage) => boolean;
   private readonly onStateChange?: (diagnostics: AudioSessionDiagnostics) => void;
   private readonly onError?: (error: Error) => void;
+  private readonly onTranscript?: AudioSessionControllerOptions['onTranscript'];
+  private readonly playbackEnabled: boolean;
+  private readonly captureEnabled: boolean;
   private state: AudioSessionState = 'IDLE';
   private connectionState: WebSocketAudioState = 'CLOSED';
   private handshakeComplete = false;
@@ -68,6 +82,10 @@ export class AudioSessionController {
   private microphoneMuted = false;
   private speakerMuted = false;
   private stopping = false;
+  private silenceTailChunks = 0;
+  private speechStreamActive = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   public constructor(options: AudioSessionControllerOptions) {
     this.createHandshake = options.createHandshake;
@@ -77,6 +95,9 @@ export class AudioSessionController {
       options.isHandshakeComplete ?? isProposedAudioHandshakeAck;
     this.onStateChange = options.onStateChange;
     this.onError = options.onError;
+    this.onTranscript = options.onTranscript;
+    this.playbackEnabled = options.playbackEnabled ?? true;
+    this.captureEnabled = options.captureEnabled ?? true;
     this.playback = new TranslatedAudioPlayback({
       ...options.playback,
       onStateChange: () => this.publishDiagnostics(),
@@ -84,8 +105,10 @@ export class AudioSessionController {
     });
 
     const microphone = options.microphone ?? new MicrophoneManager();
-    this.capture = new MicrophoneAudioCapture(microphone, (chunk) =>
-      this.forwardMicrophoneChunk(chunk),
+    this.capture = new MicrophoneAudioCapture(
+      microphone,
+      (chunk) => this.forwardMicrophoneChunk(chunk),
+      (error) => this.reportError(error),
     );
     this.transport = new WebSocketAudioTransport({
       url: options.url,
@@ -101,14 +124,23 @@ export class AudioSessionController {
     if (this.pendingStart !== null) {
       return this.pendingStart;
     }
+    if (this.state === 'LISTENING') {
+      if (this.playbackEnabled) {
+        return this.playback.start();
+      }
+      return;
+    }
     if (this.state === 'CAPTURING' || this.state === 'MIC_MUTED') {
       return;
     }
 
     const generation = ++this.generation;
     this.stopping = false;
+    this.clearReconnectTimer();
     this.lastError = null;
     this.handshakeComplete = false;
+    this.silenceTailChunks = 0;
+    this.speechStreamActive = false;
     this.setState('CONNECTING');
     const pending = this.startSession(generation);
     this.pendingStart = pending;
@@ -122,9 +154,13 @@ export class AudioSessionController {
   public stop(): void {
     this.generation += 1;
     this.stopping = true;
+    this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
     this.pendingStart = null;
     this.handshakeComplete = false;
     this.capture.stop();
+    this.silenceTailChunks = 0;
+    this.speechStreamActive = false;
     this.transport.clearPendingChunks();
     this.transport.disconnect();
     this.playback.stop();
@@ -136,6 +172,9 @@ export class AudioSessionController {
       return;
     }
     this.capture.mute();
+    this.endAudioStream();
+    this.silenceTailChunks = 0;
+    this.speechStreamActive = false;
     this.microphoneMuted = true;
     this.setState('MIC_MUTED');
   }
@@ -183,7 +222,9 @@ export class AudioSessionController {
 
   private async startSession(generation: number): Promise<void> {
     try {
-      await this.playback.start();
+      if (this.playbackEnabled) {
+        await this.playback.start();
+      }
       await this.transport.connect();
       this.assertCurrent(generation);
       this.setState('AUTHENTICATING');
@@ -191,9 +232,12 @@ export class AudioSessionController {
         throw new Error('Unable to send the audio session handshake.');
       }
       await this.waitForHandshake(generation);
-      await this.capture.start();
+      if (this.captureEnabled) {
+        await this.capture.start();
+      }
       this.assertCurrent(generation);
-      this.setState(this.microphoneMuted ? 'MIC_MUTED' : 'CAPTURING');
+      this.reconnectAttempts = 0;
+      this.setState(this.captureEnabled ? (this.microphoneMuted ? 'MIC_MUTED' : 'CAPTURING') : 'LISTENING');
     } catch (error: unknown) {
       if (this.isCurrent(generation)) {
         this.cleanupAfterFailure();
@@ -231,13 +275,41 @@ export class AudioSessionController {
       this.state !== 'STOPPED' &&
       this.state !== 'ERROR'
     ) {
+      const wasActive = this.handshakeComplete || this.state === 'CAPTURING' || this.state === 'MIC_MUTED' || this.state === 'LISTENING';
       this.generation += 1;
       this.handshakeComplete = false;
       this.capture.stop();
       this.transport.clearPendingChunks();
       this.playback.stop();
-      this.setState('ERROR');
-      this.reportError(new Error('Audio session WebSocket disconnected.'));
+      if (wasActive && this.reconnectAttempts < MAX_TRANSPORT_RECONNECTS) {
+        this.setState('CONNECTING');
+        this.scheduleReconnect();
+      } else {
+        this.setState('ERROR');
+        this.reportError(new Error('Audio session WebSocket disconnected.'));
+      }
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null || this.stopping) return;
+    this.reconnectAttempts += 1;
+    const delay = TRANSPORT_RECONNECT_DELAY_MS * this.reconnectAttempts;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.start().catch((error: unknown) => {
+        if (this.reconnectAttempts >= MAX_TRANSPORT_RECONNECTS) {
+          this.setState('ERROR');
+          this.reportError(error instanceof Error ? error : new Error('Unable to reconnect the audio session.'));
+        }
+      });
+    }, delay);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
   }
 
@@ -251,9 +323,21 @@ export class AudioSessionController {
       return;
     }
 
+    if (typeof message === 'string') {
+      try {
+        const parsed = JSON.parse(message) as { type?: string; direction?: 'source' | 'translated'; text?: string; final?: boolean };
+        if (parsed.type === 'transcript' && parsed.direction && parsed.text) {
+          this.onTranscript?.({ direction: parsed.direction, text: parsed.text, final: parsed.final ?? true });
+          return;
+        }
+      } catch {
+        // Ignore non-JSON control frames after the handshake.
+      }
+    }
+
     try {
       const chunk = this.decodeTranslatedAudio(message);
-      if (chunk !== null && this.playback.enqueueAudio(chunk)) {
+      if (this.playbackEnabled && chunk !== null && this.playback.enqueueAudio(chunk)) {
         this.receivedChunks += 1;
       }
       this.publishDiagnostics();
@@ -271,10 +355,42 @@ export class AudioSessionController {
     ) {
       return;
     }
+    if (!this.containsSpeech(chunk.pcm16)) {
+      if (this.silenceTailChunks === 0) {
+        if (this.speechStreamActive) {
+          this.endAudioStream();
+          this.speechStreamActive = false;
+        }
+        return;
+      }
+      this.silenceTailChunks -= 1;
+    } else {
+      // Keep a short tail so Gemini can detect the end of the utterance, then
+      // stop forwarding silence instead of repeatedly extending old speech.
+      this.silenceTailChunks = SILENCE_TAIL_CHUNKS;
+      this.speechStreamActive = true;
+    }
     if (this.transport.sendChunk(chunk)) {
       this.sentChunks += 1;
       this.publishDiagnostics();
     }
+  }
+
+  private endAudioStream(): void {
+    if (!this.handshakeComplete || this.connectionState !== 'OPEN') return;
+    this.transport.sendPayload(JSON.stringify({ type: 'audio_stream_end' }));
+  }
+
+  private containsSpeech(pcm16: ArrayBuffer): boolean {
+    if (pcm16.byteLength < 2 || pcm16.byteLength % 2 !== 0) return false;
+    const view = new DataView(pcm16);
+    let energy = 0;
+    const sampleCount = pcm16.byteLength / 2;
+    for (let index = 0; index < sampleCount; index += 1) {
+      const sample = view.getInt16(index * 2, true) / 32768;
+      energy += sample * sample;
+    }
+    return Math.sqrt(energy / sampleCount) >= SPEECH_RMS_THRESHOLD;
   }
 
   private cleanupAfterFailure(): void {

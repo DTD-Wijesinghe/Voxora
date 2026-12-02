@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { GoogleGenAI, Modality } from '@google/genai';
+import { EndSensitivity, GoogleGenAI, Modality, StartSensitivity } from '@google/genai';
 import type { LiveConnectParameters, LiveServerMessage, Session } from '@google/genai';
 import type { TranslationEvent, TranslationProvider } from '@voxora/contracts';
 import { TranslationProviderError } from './errors.js';
@@ -86,7 +86,7 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
   const maxBufferedChunks = options.maxBufferedChunks ?? 20;
 
   return {
-    async start({ targetLanguage, onEvent }) {
+    async start({ targetLanguage, sourceLanguage, sessionMode, onEvent }) {
       if (!BCP47_PATTERN.test(targetLanguage)) {
         throw new TranslationProviderError(
           'UNSUPPORTED_LANGUAGE',
@@ -102,6 +102,11 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
       let current: LiveSession | undefined;
       let resumeHandle: string | undefined;
       const pendingAudio: ArrayBuffer[] = [];
+      const inputLanguageCodes = sourceLanguage
+        ? sessionMode === 'sinhala'
+          ? ['si']
+          : [...new Set([sourceLanguage, 'si', 'en', 'ta', 'es', 'fr', 'de', 'ja'])]
+        : undefined;
 
       function handleMessage(message: LiveServerMessage): void {
         if (message.setupComplete) onEvent({ type: 'status', status: 'live' });
@@ -143,9 +148,23 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
             model,
             config: {
               responseModalities: [Modality.AUDIO],
-              inputAudioTranscription: {},
+              systemInstruction: {
+                parts: [{ text: transcriptionInstruction(sessionMode, sourceLanguage) }],
+              },
+              inputAudioTranscription: inputLanguageCodes ? { languageCodes: inputLanguageCodes } : {},
               outputAudioTranscription: {},
               translationConfig: { targetLanguageCode: targetLanguage },
+              realtimeInputConfig: {
+                automaticActivityDetection: {
+                  disabled: false,
+                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                  // End turns quickly for live translation, but retain enough
+                  // tail silence to avoid clipping the final syllable.
+                  prefixPaddingMs: 160,
+                  silenceDurationMs: 300,
+                },
+              },
               sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
             },
             callbacks: {
@@ -201,6 +220,10 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
           if (attempt > 0 || cause) await sleep(reconnectDelayMs * 2 ** attempt);
           if (stopped) return;
           try {
+            // A resumable Gemini session already retains the audio context.
+            // Re-sending buffered chunks here makes the same spoken phrase
+            // translate twice after a normal go-away/reconnect cycle.
+            const resumeExistingSession = Boolean(resumeHandle);
             const session = await open();
             if (stopped) {
               session.close();
@@ -209,7 +232,9 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
             // Gemini's setupComplete message on the new connection reports `live`.
             current = session;
             reconnecting = false;
-            for (const chunk of pendingAudio.splice(0)) send(chunk);
+            const chunksToReplay = resumeExistingSession ? [] : pendingAudio.splice(0);
+            if (resumeExistingSession) pendingAudio.length = 0;
+            for (const chunk of chunksToReplay) send(chunk);
             return;
           } catch (error) {
             lastCode = toProviderError(error).code;
@@ -248,6 +273,11 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
             pendingAudio.push(pcm16.slice(0));
             void reconnect('PROVIDER_UNAVAILABLE');
           }
+        },
+
+        async endAudioStream() {
+          if (stopped) return;
+          current?.sendRealtimeInput({ audioStreamEnd: true });
         },
 
         async close() {
@@ -324,6 +354,26 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
 
 function isFinal(text: string, finished: boolean | undefined): boolean {
   return finished ?? SENTENCE_END.test(text);
+}
+
+function transcriptionInstruction(sessionMode: 'sinhala' | 'mix' | undefined, sourceLanguage: string | undefined): string {
+  if (sessionMode === 'sinhala' || sourceLanguage === 'si') {
+    return [
+      'This is a live voice translation session.',
+      'The speaker input is Sinhala only.',
+      'Recognize the spoken audio as Sinhala and keep the input transcription in Sinhala script.',
+      'Do not guess Japanese, Tamil, or another language when the speaker is speaking Sinhala.',
+      'Keep the translation output in the requested target language.',
+    ].join(' ');
+  }
+
+  return [
+    'This is a live voice translation session.',
+    'Detect the spoken input language for each utterance.',
+    'Keep the input transcription faithful to the detected language and its original script.',
+    'Do not invent text in a different language when the audio is unclear.',
+    'Keep the translation output in the requested target language.',
+  ].join(' ');
 }
 
 /** Reads the rate from a MIME type such as "audio/pcm;rate=24000". */

@@ -3,7 +3,19 @@ import type { JoinResult } from '../types';
 
 export interface AuthSession { token: string; user: { role: 'admin' | 'user'; email: string; displayName: string; expiresAt: number }; }
 
-const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? `http://${window.location.hostname}:3000`;
+const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? window.location.origin;
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+
+  public constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export async function login(input: { email: string; password: string; displayName?: string }): Promise<AuthSession> {
   return request<AuthSession>('/api/auth/login', { method: 'POST', body: JSON.stringify(input) });
@@ -18,11 +30,23 @@ export async function logout(token: string): Promise<void> {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
+    headers,
   });
-  if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
+  if (!response.ok) {
+    let message = `Request failed with status ${response.status}`;
+    let code: string | undefined;
+    try {
+      const body = await response.json() as { message?: string; code?: string };
+      message = body.message ?? message;
+      code = body.code;
+    } catch { /* Keep the status message for non-JSON responses. */ }
+    throw new ApiError(response.status, message, code);
+  }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
@@ -45,16 +69,17 @@ export async function createSession(input: CreateSessionRequest): Promise<JoinRe
 }
 
 export async function joinSession(input: CreateSessionRequest & { joinCode: string }): Promise<JoinResult> {
-  try {
-    const session = await request<Session>(`/api/sessions/${encodeURIComponent(input.joinCode)}/join`, {
-      method: 'POST',
-      body: JSON.stringify({ displayName: input.displayName, targetLanguage: input.targetLanguage }),
-    });
-    return { session, isMock: false };
-  } catch (error) {
-    console.warn('API join session failed, falling back to local session:', error);
-    return { session: createMockSession(input, input.joinCode.toUpperCase()), isMock: true };
-  }
+  // Joining is a server-authorized action. Never create a local fallback here:
+  // an unknown code must remain an error instead of opening a fake room.
+  const session = await request<Session>(`/api/sessions/${encodeURIComponent(input.joinCode)}/join`, {
+    method: 'POST',
+    body: JSON.stringify({ displayName: input.displayName, targetLanguage: input.targetLanguage }),
+  });
+  return { session, isMock: false };
+}
+
+export async function leaveSession(sessionId: string, participantId: string): Promise<void> {
+  await request<void>(`/api/sessions/${encodeURIComponent(sessionId)}/participants/${encodeURIComponent(participantId)}`, { method: 'DELETE' });
 }
 
 // Provisional until the backend exposes a participant-preference endpoint.

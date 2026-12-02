@@ -32,8 +32,11 @@ export interface TranslatedAudioPlaybackDiagnostics {
   expectedSequence: number | null;
 }
 
-const DEFAULT_MAX_BUFFERED_CHUNKS = 8;
-const DEFAULT_MISSING_SEQUENCE_WAIT_MS = 120;
+// Gemini may deliver several translated chunks in a burst. Keep enough room
+// for that burst without adding a fixed startup delay; contiguous chunks are
+// scheduled immediately by scheduleAvailable().
+const DEFAULT_MAX_BUFFERED_CHUNKS = 24;
+const DEFAULT_MISSING_SEQUENCE_WAIT_MS = 250;
 
 export class TranslatedAudioPlayback {
   private readonly sampleRate: number;
@@ -53,8 +56,6 @@ export class TranslatedAudioPlayback {
   private state: TranslatedAudioPlaybackState = 'IDLE';
   private muted = false;
   private playedChunks = 0;
-  /** Guard against repeated audio: tracks sequence numbers that have already been scheduled. */
-  private readonly playedSequences = new Set<number>();
 
   public constructor(options: TranslatedAudioPlaybackOptions) {
     if (!Number.isFinite(options.sampleRate) || options.sampleRate <= 0) {
@@ -141,7 +142,6 @@ export class TranslatedAudioPlayback {
     this.clearScheduledPlayback();
     this.clearGapTimer();
     this.buffer.clear();
-    this.playedSequences.clear();
     this.closeContext();
     this.muted = false;
     this.setState('STOPPED');
@@ -170,10 +170,6 @@ export class TranslatedAudioPlayback {
     if (this.gain !== null) {
       this.gain.gain.setValueAtTime(0, this.context?.currentTime ?? 0);
     }
-    // Stop in-flight sources immediately so audio cuts off without delay.
-    this.clearScheduledPlayback();
-    this.buffer.clear();
-    this.clearGapTimer();
     if (this.state === 'PLAYING') {
       this.setState('MUTED');
     }
@@ -194,7 +190,6 @@ export class TranslatedAudioPlayback {
     this.clearScheduledPlayback();
     this.clearGapTimer();
     this.buffer.clear(initialSequence);
-    this.playedSequences.clear();
     this.nextStartTime = this.context?.currentTime ?? 0;
     this.publishDiagnostics();
   }
@@ -217,7 +212,7 @@ export class TranslatedAudioPlayback {
         throw new Error('This browser does not support Web Audio playback.');
       }
 
-      context = new AudioContext();
+      context = new AudioContext({ latencyHint: 'interactive' });
       const gain = context.createGain();
       gain.gain.value = this.muted ? 0 : 1;
       gain.connect(context.destination);
@@ -258,16 +253,9 @@ export class TranslatedAudioPlayback {
         break;
       }
 
-      // Prevent repeated audio: skip chunks we have already scheduled
-      if (this.playedSequences.has(chunk.sequence)) {
-        this.playedChunks += 1;
-        this.publishDiagnostics();
-        continue;
-      }
-      this.playedSequences.add(chunk.sequence);
-
+      const sampleRate = chunk.sampleRate ?? this.sampleRate;
       const samples = this.decodePcm16(chunk.pcm16);
-      const audioBuffer = context.createBuffer(1, samples.length, this.sampleRate);
+      const audioBuffer = context.createBuffer(1, samples.length, sampleRate);
       audioBuffer.getChannelData(0).set(samples);
       const source = context.createBufferSource();
       source.buffer = audioBuffer;

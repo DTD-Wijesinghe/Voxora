@@ -1,39 +1,49 @@
 import { useEffect, useState } from 'react';
-import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest } from '@voxora/contracts';
+import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionMode } from '@voxora/contracts';
 import { BrandMark } from '../components/BrandMark';
-import { ConversationModeSelector, type ConversationMode } from '../components/ConversationModeSelector';
+import { supportedLanguages } from '../lib/languages';
 
-const API = import.meta.env.VITE_API_BASE_URL ?? `http://${window.location.hostname}:3000`;
+const API = import.meta.env.VITE_API_BASE_URL ?? window.location.origin;
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(`${API}${path}`, { ...init, headers: { 'Content-Type': 'application/json', ...init?.headers } });
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const r = await fetch(`${API}${path}`, { ...init, headers });
   if (!r.ok) throw new Error(await r.text());
+  if (r.status === 204) return undefined as T;
   return r.json();
 }
 
-interface AdminDashboardProps { onBack: () => void; authToken: string; onLogout: () => void; }
+interface AdminDashboardProps { onBack: () => void; authToken: string; onLogout: () => void; onOpenSession: (session: AdminSession) => void; }
 
-export function AdminDashboard({ onBack, authToken, onLogout }: AdminDashboardProps) {
+export function AdminDashboard({ onBack, authToken, onLogout, onOpenSession }: AdminDashboardProps) {
   const [sessions, setSessions] = useState<AdminSession[]>([]);
   const [creating, setCreating] = useState(false);
   const [editId, setEditId] = useState<string | null>(null);
-  const [form, setForm] = useState<CreateAdminSessionRequest>({ title: '', participantLimit: 10, expiresInMinutes: 60 });
-  const [conversationMode, setConversationMode] = useState<ConversationMode>('personal-two-way');
+  const [form, setForm] = useState<CreateAdminSessionRequest>({ title: '', participantLimit: 10, expiresInMinutes: 60, mode: 'mix', sourceLanguage: 'si' });
   const [editForm, setEditForm] = useState<UpdateAdminSessionRequest>({});
   const [error, setError] = useState('');
 
-  async function load() {
-    try { setSessions(await apiFetch<AdminSession[]>('/api/admin/sessions', { headers: { Authorization: `Bearer ${authToken}` } })); } catch { setError('Your admin session has expired. Please sign in again.'); }
+  async function load(showError = true) {
+    try {
+      const headers = { Authorization: `Bearer ${authToken}` };
+      const nextSessions = await apiFetch<AdminSession[]>('/api/admin/sessions', { headers });
+      setSessions(nextSessions);
+    } catch { if (showError) setError('Your admin session has expired. Please sign in again.'); }
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    void load();
+    const refreshTimer = window.setInterval(() => { void load(false); }, 3000);
+    return () => window.clearInterval(refreshTimer);
+  }, [authToken]);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
     setError('');
     try {
-      await apiFetch('/api/admin/sessions', { method: 'POST', headers: { Authorization: `Bearer ${authToken}` }, body: JSON.stringify(form) });
-      setForm({ title: '', participantLimit: 10, expiresInMinutes: 60 });
+      await apiFetch('/api/admin/sessions', { method: 'POST', headers: { Authorization: `Bearer ${authToken}` }, body: JSON.stringify({ ...form, sourceLanguage: form.mode === 'sinhala' ? 'si' : form.sourceLanguage }) });
+      setForm({ title: '', participantLimit: 10, expiresInMinutes: 60, mode: 'mix', sourceLanguage: 'si' });
       setCreating(false);
       load();
     } catch (err: any) { setError(err.message); }
@@ -49,8 +59,11 @@ export function AdminDashboard({ onBack, authToken, onLogout }: AdminDashboardPr
 
   async function handleDelete(id: string) {
     if (!confirm('Delete this session?')) return;
-    await apiFetch(`/api/admin/sessions/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${authToken}` } });
-    load();
+    try {
+      setError('');
+      await apiFetch(`/api/admin/sessions/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${authToken}` } });
+      await load();
+    } catch (err: any) { setError(err.message || 'Unable to delete the session.'); }
   }
 
   return (
@@ -63,6 +76,19 @@ export function AdminDashboard({ onBack, authToken, onLogout }: AdminDashboardPr
       </header>
 
       <main className="admin-main">
+        <section className="admin-hero">
+          <div>
+            <span className="eyebrow">Control centre</span>
+            <h1>Run every conversation with confidence.</h1>
+            <p>Create secure rooms, share the QR code, and monitor participation from one focused workspace.</p>
+          </div>
+          <div className="admin-hero__mark" aria-hidden="true">⌁</div>
+        </section>
+        <section className="admin-stats" aria-label="Session summary">
+          <article><span>Active rooms</span><strong>{sessions.filter((session) => session.status === 'live' || session.status === 'connecting').length}</strong><small>Ready for participants</small></article>
+          <article><span>Total rooms</span><strong>{sessions.length}</strong><small>Managed from this account</small></article>
+          <article><span>Participants</span><strong>{sessions.reduce((total, session) => total + session.participants.length, 0)}</strong><small>Across all rooms</small></article>
+        </section>
         {error && <p className="form-error" role="alert">{error}</p>}
 
         {creating && (
@@ -77,7 +103,13 @@ export function AdminDashboard({ onBack, authToken, onLogout }: AdminDashboardPr
             <label className="field"><span className="field__label">Expires In (minutes)</span>
               <input className="field__control" type="number" min={5} max={1440} value={form.expiresInMinutes} onChange={e => setForm(f => ({ ...f, expiresInMinutes: Number(e.target.value) }))} />
             </label>
-            <ConversationModeSelector value={conversationMode} onChange={setConversationMode} />
+            <label className="field"><span className="field__label">Voice input mode</span>
+              <select className="field__control" value={form.mode} onChange={e => setForm(f => ({ ...f, mode: e.target.value as SessionMode, sourceLanguage: e.target.value === 'sinhala' ? 'si' : f.sourceLanguage }))}><option value="mix">Mix mode — automatic language detection</option><option value="sinhala">Sinhala mode — Sinhala input only</option></select>
+            </label>
+            {form.mode === 'mix' ? <label className="field"><span className="field__label">Primary organizer language</span>
+              <select className="field__control" value={form.sourceLanguage} onChange={e => setForm(f => ({ ...f, sourceLanguage: e.target.value }))}>{supportedLanguages.map(language => <option key={language.code} value={language.code}>{language.flag} - {language.label}</option>)}</select>
+              <span className="field__help">Select the language used most often. Other languages are also accepted and detected automatically.</span>
+            </label> : <p className="mode-help"><strong>Sinhala-only input:</strong> the organizer should speak Sinhala in this session.</p>}
             <div className="admin-form-actions">
               <button className="button button--primary" type="submit">Create</button>
               <button className="button button--ghost" type="button" onClick={() => setCreating(false)}>Cancel</button>
@@ -107,10 +139,14 @@ export function AdminDashboard({ onBack, authToken, onLogout }: AdminDashboardPr
                     <h3>{s.title}</h3>
                     <p className="admin-session-meta"><strong>Code:</strong> <code>{s.joinCode}</code></p>
                     <p className="admin-session-meta"><strong>Status:</strong> <span className={`status-badge status-badge--${s.status}`}>{s.status}</span></p>
-                    <p className="admin-session-meta"><strong>Participants:</strong> {s.participants.length} / {s.participantLimit}</p>
+                    <p className="admin-session-meta"><strong>Mode:</strong> {s.mode === 'sinhala' ? 'Sinhala only' : 'Mix / auto-detect'}</p>
+                    <p className="admin-session-meta"><strong>Organizer input:</strong> {s.mode === 'mix' ? 'Automatically detected' : s.sourceLanguage === 'si' ? 'Sinhala' : 'English'}</p>
+                    <p className="admin-session-meta"><strong>Attendees:</strong> {s.participants.filter((participant) => !participant.isHost).length} / {s.participantLimit}</p>
+                    <div className="admin-participants" aria-label={`Participants in ${s.title}`}><strong>Joined now</strong>{s.participants.map((participant) => <span key={participant.id} className="admin-participant">{participant.displayName}{participant.isHost ? ' · organizer' : ` · ${participant.targetLanguage}`}</span>)}</div>
                     <p className="admin-session-meta"><strong>Expires:</strong> {new Date(s.expiresAt).toLocaleString()}</p>
                     <p className="admin-session-meta admin-session-url"><strong>Join URL:</strong> <a href={s.qrUrl} target="_blank" rel="noreferrer">{s.qrUrl}</a></p>
                     <div className="admin-form-actions">
+                      <button className="button button--primary button--small" type="button" onClick={() => onOpenSession(s)}>Open live room</button>
                       <button className="button button--ghost button--small" type="button" onClick={() => { setEditId(s.id); setEditForm({ title: s.title, participantLimit: s.participantLimit }); }}>Edit</button>
                       <button className="button button--danger button--small" type="button" onClick={() => handleDelete(s.id)}>Delete</button>
                     </div>

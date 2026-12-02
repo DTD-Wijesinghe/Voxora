@@ -54,6 +54,42 @@ describe('createGeminiTranslationProvider', () => {
       translationConfig: { targetLanguageCode: 'si' },
       inputAudioTranscription: {},
       outputAudioTranscription: {},
+      realtimeInputConfig: {
+        automaticActivityDetection: {
+          disabled: false,
+          prefixPaddingMs: 160,
+          silenceDurationMs: 300,
+        },
+      },
+    });
+  });
+
+  it('uses a strict Sinhala hint in Sinhala mode', async () => {
+    const gemini = fakeGemini();
+    await createGeminiTranslationProvider({ connect: gemini.connect }).start({
+      targetLanguage: 'ta',
+      sourceLanguage: 'si',
+      sessionMode: 'sinhala',
+      onEvent: () => {},
+    });
+    expect(gemini.params?.config).toMatchObject({
+      inputAudioTranscription: { languageCodes: ['si'] },
+    });
+    expect(gemini.params?.config?.systemInstruction).toMatchObject({
+      parts: [{ text: expect.stringContaining('Sinhala only') }],
+    });
+  });
+
+  it('prioritizes the selected language while keeping mix mode multilingual', async () => {
+    const gemini = fakeGemini();
+    await createGeminiTranslationProvider({ connect: gemini.connect }).start({
+      targetLanguage: 'ta',
+      sourceLanguage: 'si',
+      sessionMode: 'mix',
+      onEvent: () => {},
+    });
+    expect(gemini.params?.config).toMatchObject({
+      inputAudioTranscription: { languageCodes: ['si', 'en', 'ta', 'es', 'fr', 'de', 'ja'] },
     });
   });
 
@@ -201,6 +237,27 @@ describe('reconnecting', () => {
     expect(sent).toEqual(['AQ==', 'Ag==']);
   });
 
+  it('does not replay buffered audio when the session resumes', async () => {
+    const gemini = fakeGemini();
+    const { session } = await startSession(gemini);
+    gemini.message({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-1' } });
+    let openSecond: () => void = () => {};
+    gemini.connect.mockImplementationOnce(async (params) => {
+      await new Promise<void>((resolve) => (openSecond = resolve));
+      const second = { sendRealtimeInput: vi.fn(), close: vi.fn() };
+      gemini.connections.push({ params, session: second });
+      return second;
+    });
+
+    gemini.callbacks.onclose?.({ code: 1006, reason: '' } as CloseEvent);
+    await session.sendAudio(new Uint8Array([1]).buffer);
+    await flush();
+    openSecond();
+    await flush();
+
+    expect(gemini.session.sendRealtimeInput).not.toHaveBeenCalled();
+  });
+
   it('switches connections when Gemini announces it is going away', async () => {
     const { gemini, events } = await startSession();
     const first = gemini.session;
@@ -264,6 +321,27 @@ describe('reconnecting', () => {
 
     expect(events).toHaveLength(count);
     expect(gemini.connect).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears buffered audio when the provider is closed during reconnect', async () => {
+    const gemini = fakeGemini();
+    const { session } = await startSession(gemini);
+    let resolveReconnect!: (next: LiveSession) => void;
+    gemini.connect.mockImplementationOnce(() => new Promise<LiveSession>((resolve) => {
+      resolveReconnect = resolve;
+    }));
+
+    gemini.callbacks.onclose?.({ code: 1011, reason: '' } as CloseEvent);
+    await flush();
+    await session.sendAudio(new Uint8Array([1, 2]).buffer);
+    await session.close();
+
+    const replacement = { sendRealtimeInput: vi.fn(), close: vi.fn() } as LiveSession & { sendRealtimeInput: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> };
+    resolveReconnect(replacement);
+    await flush();
+
+    expect(replacement.close).toHaveBeenCalledOnce();
+    expect(replacement.sendRealtimeInput).not.toHaveBeenCalled();
   });
 });
 

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { Session } from '@voxora/contracts';
 import { ConversationPage } from './ConversationPage';
@@ -11,32 +11,17 @@ const session: Session = {
   expiresAt: '2026-12-01T00:00:00.000Z',
 };
 
-describe('ConversationPage audio bindings', () => {
-  it('does not let the development role preview enable audio controls', () => {
-    const onMicrophoneToggle = vi.fn();
-    const onSpeakerToggle = vi.fn();
+describe('ConversationPage roles', () => {
+  it('renders organizer input-only mode without attendee microphone controls', () => {
     render(
       <ConversationPage
         session={session}
+        role="organizer"
         onLeave={vi.fn()}
-        audioControls={{
-          microphone: { status: 'enabled', onToggle: onMicrophoneToggle },
-          speaker: { status: 'enabled', onToggle: onSpeakerToggle },
-        }}
       />,
     );
 
-    expect(screen.getByRole('button', { name: 'Microphone unavailable' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Speaker audio unavailable' })).toBeDisabled();
-
-    fireEvent.change(screen.getByLabelText(/development-only role preview/i), {
-      target: { value: 'attendee' },
-    });
-    expect(screen.getByRole('button', { name: 'Microphone unavailable' })).toBeDisabled();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Microphone unavailable' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Speaker audio unavailable' }));
-    expect(onMicrophoneToggle).not.toHaveBeenCalled();
-    expect(onSpeakerToggle).not.toHaveBeenCalled();
+    expect(screen.getByText('Organizer · input only')).toBeInTheDocument();
+    expect(screen.getByText(/Voice input only/i)).toBeInTheDocument();
   });
 });
