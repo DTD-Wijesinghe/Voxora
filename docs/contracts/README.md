@@ -14,3 +14,11 @@ Affects: Member 2 (audio playback), Member 1 (captions), Member 4 (WebSocket for
 
 Input audio is unchanged: PCM16 mono little-endian at 16 000 Hz, 100 ms (3 200-byte) chunks.
 
+
+### 2026-12-02 — Caption lines close on silence (Member 3)
+
+Affects: Member 1 (captions), Member 4 (WebSocket forwarding).
+
+- A transcript event may now arrive with empty `text` and `final: true`. It closes the current caption line when the speaker pauses for about 1.5 seconds without sentence-ending punctuation, or when the session ends. Append the (empty) text and start a new line.
+- Sentence ends are now also recognised for `।`, `॥`, `؟`, `۔` and `…`, and abbreviations such as "Dr." no longer end a sentence.
+

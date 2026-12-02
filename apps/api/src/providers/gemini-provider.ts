@@ -4,6 +4,7 @@ import type { LiveConnectParameters, LiveServerMessage, Session } from '@google/
 import type { TranslationEvent, TranslationProvider } from '@voxora/contracts';
 import { TranslationProviderError } from './errors.js';
 import type { ProviderErrorCode } from './errors.js';
+import { createCaptionSegmenter } from './caption-segmenter.js';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-live-translate-preview';
 export const INPUT_AUDIO_MIME_TYPE = 'audio/pcm;rate=16000';
@@ -11,8 +12,6 @@ export const INPUT_AUDIO_MIME_TYPE = 'audio/pcm;rate=16000';
 export const OUTPUT_SAMPLE_RATE = 24_000;
 
 const BCP47_PATTERN = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
-// The translate model never marks transcripts finished, so a sentence end closes a caption line.
-const SENTENCE_END = /[.!?。？！]["'”’)]?\s*$/;
 
 export type LiveSession = Pick<Session, 'sendRealtimeInput' | 'close'>;
 export type LiveConnect = (params: LiveConnectParameters) => Promise<LiveSession>;
@@ -103,6 +102,17 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
       let resumeHandle: string | undefined;
       const pendingAudio: ArrayBuffer[] = [];
 
+      const inputSegmenter = createCaptionSegmenter({
+        emit: (text, final) => {
+          if (!stopped) onEvent({ type: 'input_transcript', text, final });
+        },
+      });
+      const outputSegmenter = createCaptionSegmenter({
+        emit: (text, final) => {
+          if (!stopped) onEvent({ type: 'output_transcript', text, final });
+        },
+      });
+
       function handleMessage(message: LiveServerMessage): void {
         if (message.setupComplete) onEvent({ type: 'status', status: 'live' });
 
@@ -115,13 +125,9 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
         if (!content) return;
 
         const input = content.inputTranscription;
-        if (input?.text) {
-          onEvent({ type: 'input_transcript', text: input.text, final: isFinal(input.text, input.finished) });
-        }
+        if (input?.text) inputSegmenter.push(input.text, input.finished);
         const output = content.outputTranscription;
-        if (output?.text) {
-          onEvent({ type: 'output_transcript', text: output.text, final: isFinal(output.text, output.finished) });
-        }
+        if (output?.text) outputSegmenter.push(output.text, output.finished);
         for (const part of content.modelTurn?.parts ?? []) {
           const data = part.inlineData?.data;
           if (!data) continue;
@@ -170,6 +176,10 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
       }
 
       function end(code: ProviderErrorCode): void {
+        inputSegmenter.flush();
+        outputSegmenter.flush();
+        inputSegmenter.dispose();
+        outputSegmenter.dispose();
         stopped = true;
         current = undefined;
         pendingAudio.length = 0;
@@ -252,6 +262,10 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
 
         async close() {
           if (stopped) return;
+          inputSegmenter.flush();
+          outputSegmenter.flush();
+          inputSegmenter.dispose();
+          outputSegmenter.dispose();
           stopped = true;
           generation += 1;
           pendingAudio.length = 0;
@@ -320,10 +334,6 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
       },
     );
   });
-}
-
-function isFinal(text: string, finished: boolean | undefined): boolean {
-  return finished ?? SENTENCE_END.test(text);
 }
 
 /** Reads the rate from a MIME type such as "audio/pcm;rate=24000". */
