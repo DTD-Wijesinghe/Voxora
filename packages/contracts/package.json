@@ -8,7 +8,7 @@
   "scripts": {
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "echo No contract tests yet"
+    "test": "vitest run src/index.test.ts"
   }
 }
 

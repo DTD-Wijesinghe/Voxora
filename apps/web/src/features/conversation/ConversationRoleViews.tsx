@@ -3,6 +3,11 @@ import { AudioToggleControl, type AudioControlBinding } from '../../components/A
 import { CaptionsPanel } from '../../components/CaptionsPanel';
 import { LanguageSelector } from '../../components/LanguageSelector';
 import { ParticipantList } from '../../components/ParticipantList';
+import { QaFileUpload, type QaFileUploadProps } from '../../components/QaFileUpload';
+import {
+  TranscriptDownloadButtons,
+  type TranscriptDownloadOptions,
+} from '../../components/TranscriptDownloadButtons';
 import { languageLabel } from '../../lib/languages';
 import type { Caption, UiSessionStatus } from '../../types';
 
@@ -11,6 +16,8 @@ interface SharedRoleViewProps {
   captions: Caption[];
   language: string;
   onLanguageChange: (language: string) => void;
+  transcriptDownloads?: TranscriptDownloadOptions;
+  qaUpload?: QaFileUploadProps;
   microphoneControl?: AudioControlBinding;
   speakerControl?: AudioControlBinding;
 }
@@ -45,6 +52,8 @@ function LanguagePreference({
 export function OrganizerConversationView({
   session,
   captions,
+  transcriptDownloads,
+  qaUpload,
   microphoneControl,
   speakerControl,
 }: SharedRoleViewProps) {
@@ -84,6 +93,8 @@ export function OrganizerConversationView({
           </div>
         </div>
         <CaptionsPanel captions={captions} />
+        <TranscriptDownloadButtons downloads={transcriptDownloads} />
+        <QaFileUpload {...(qaUpload ?? { canUpload: false })} />
       </section>
     </main>
   );
@@ -95,6 +106,8 @@ export function SpeakerConversationView({
   language,
   onLanguageChange,
   status,
+  transcriptDownloads,
+  qaUpload,
   microphoneControl,
   speakerControl,
 }: SpeakerRoleViewProps) {
@@ -125,6 +138,8 @@ export function SpeakerConversationView({
         </div>
         <p className="role-preview-notice">Controls are unavailable until an audio session is connected.</p>
         <CaptionsPanel captions={captions} />
+        <TranscriptDownloadButtons downloads={transcriptDownloads} />
+        <QaFileUpload {...(qaUpload ?? { canUpload: false })} />
         <div className="conversation-main__footer">
           <span>Language preference: <strong>{languageLabel(language)}</strong></span>
           <span className="privacy-note">Audio controls require audio-session integration.</span>
@@ -139,6 +154,8 @@ export function AttendeeConversationView({
   language,
   onLanguageChange,
   status,
+  transcriptDownloads,
+  qaUpload,
   microphoneControl,
   speakerControl,
   microphoneAuthorized = false,
@@ -174,6 +191,8 @@ export function AttendeeConversationView({
           Microphone access requires an authorized speaking state. Controls remain unavailable until connected.
         </p>
         <CaptionsPanel captions={captions} />
+        <TranscriptDownloadButtons downloads={transcriptDownloads} />
+        <QaFileUpload {...(qaUpload ?? { canUpload: false })} />
         <div className="conversation-main__footer">
           <span>Preferred language: <strong>{languageLabel(language)}</strong></span>
           <span className="privacy-note">This preview does not change session permissions.</span>

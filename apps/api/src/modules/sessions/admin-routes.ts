@@ -1,49 +1,42 @@
 import type { FastifyInstance } from 'fastify';
-import { networkInterfaces } from 'os';
-import { adminSessions, persistAdminSessions } from './store.js';
+import { isSessionMode, type Participant } from '@voxora/contracts';
+import {
+  adminSessions,
+  clearSessionTurnState,
+  createUniqueJoinCode,
+  endSessionLifecycle,
+  expireSessionIfNeeded,
+  findSessionById,
+  findSessionByJoinCode,
+  recordSessionHistory,
+  removeSessionHistory,
+  removeSessionParticipant,
+  resetSessionTurnState,
+  sessions,
+  sessionTurnStates,
+} from './store.js';
 import { requireAdmin } from '../auth/routes.js';
-import { appendAudit, readAudit } from '../../storage/persistent-store.js';
-import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionStatus, SessionMode } from './store.js';
+import { getSessionWebOrigin } from './routes.js';
+import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionMode, SessionStatus } from './store.js';
 
-/** Returns the active Wi-Fi or LAN IPv4 address, prioritizing real Wi-Fi/Ethernet subnets over virtual adapters (e.g. VirtualBox 192.168.56.x). */
-function getLocalIp(): string {
-  if (process.env.HOST_IP) return process.env.HOST_IP;
-  const interfaces = networkInterfaces();
+const SESSION_STATUSES = new Set<string>(['connecting', 'live', 'reconnecting', 'ended']);
 
-  // Prioritize active Wi-Fi interfaces
-  for (const [name, ifaces] of Object.entries(interfaces)) {
-    if (/wi-?fi|wlan/i.test(name)) {
-      const match = ifaces?.find(i => i.family === 'IPv4' && !i.internal);
-      if (match) return match.address;
-    }
-  }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
-  // Fallback: search non-internal IPv4 skipping typical host-only/virtual adapter subnets (192.168.56.x)
-  for (const ifaces of Object.values(interfaces)) {
-    for (const iface of ifaces ?? []) {
-      if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('192.168.56.')) {
-        return iface.address;
-      }
-    }
-  }
-  return '127.0.0.1';
+function isSessionStatus(value: unknown): value is SessionStatus {
+  return typeof value === 'string' && SESSION_STATUSES.has(value);
 }
 
 export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
-  const webPort = process.env.WEB_PORT ?? '5173';
-  const webOrigin = process.env.WEB_ORIGIN?.includes('localhost')
-    ? `http://${getLocalIp()}:${webPort}`
-    : (process.env.WEB_ORIGIN ?? `http://${getLocalIp()}:${webPort}`);
+  const webOrigin = getSessionWebOrigin();
 
   // GET /api/admin/sessions – list all
   app.get('/api/admin/sessions', async (_request, reply) => {
     if (!requireAdmin(_request, reply)) return;
+    for (const session of adminSessions.values()) expireSessionIfNeeded(session);
     return reply.send(Array.from(adminSessions.values()));
-  });
-
-  app.get('/api/admin/history', async (request, reply) => {
-    if (!requireAdmin(request, reply)) return;
-    return reply.send(readAudit(100));
   });
 
   // GET /api/admin/sessions/:id – get single
@@ -51,15 +44,40 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     if (!requireAdmin(request, reply)) return;
     const session = adminSessions.get(request.params.id);
     if (!session) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
+    expireSessionIfNeeded(session);
     return reply.send(session);
   });
 
   // POST /api/admin/sessions – create
   app.post<{ Body: CreateAdminSessionRequest }>('/api/admin/sessions', async (request, reply) => {
     if (!requireAdmin(request, reply)) return;
-    const { title, participantLimit, expiresInMinutes = 60, mode = 'mix', sourceLanguage = 'si' } = request.body;
+    const body: unknown = request.body;
+    if (!isRecord(body)) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_REQUEST', message: 'A valid session request is required' });
+    }
+
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const participantLimit = body.participantLimit;
+    const expiresInMinutes = body.expiresInMinutes === undefined ? 60 : body.expiresInMinutes;
+    const mode = body.mode === undefined ? 'large_audience' : body.mode;
+    if (!title) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_REQUEST', message: 'Session title is required' });
+    }
+    if (typeof participantLimit !== 'number' || !Number.isInteger(participantLimit) || participantLimit < 1) {
+      return reply.code(400).send({ code: 'INVALID_PARTICIPANT_LIMIT', message: 'Participant limit must be a positive integer' });
+    }
+    if (!isSessionMode(mode)) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_MODE', message: 'Session mode is not supported' });
+    }
+    if (mode === 'personal_two_way' && participantLimit > 2) {
+      return reply.code(400).send({ code: 'INVALID_PARTICIPANT_LIMIT', message: 'Two-person sessions cannot exceed two participants' });
+    }
+    if (typeof expiresInMinutes !== 'number' || !Number.isFinite(expiresInMinutes) || expiresInMinutes <= 0) {
+      return reply.code(400).send({ code: 'INVALID_EXPIRY', message: 'Session expiry must be a positive number of minutes' });
+    }
+
     const id = crypto.randomUUID();
-    const joinCode = id.slice(0, 6).toUpperCase();
+    const joinCode = createUniqueJoinCode();
     const qrUrl = `${webOrigin}/join?code=${joinCode}`;
     const now = new Date();
     const session: AdminSession = {
@@ -68,16 +86,14 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       joinCode,
       status: 'connecting',
       participantLimit,
-      participants: [{ id: `organizer-${id}`, displayName: 'Organizer', targetLanguage: sourceLanguage, isHost: true }],
+      participants: [],
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + expiresInMinutes * 60 * 1000).toISOString(),
       qrUrl,
       mode,
-      sourceLanguage,
     };
     adminSessions.set(id, session);
-    persistAdminSessions();
-    appendAudit({ action: 'session.created', sessionId: id, metadata: { mode, sourceLanguage } });
+    recordSessionHistory(session);
     return reply.code(201).send(session);
   });
 
@@ -86,23 +102,125 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     if (!requireAdmin(request, reply)) return;
     const session = adminSessions.get(request.params.id);
     if (!session) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
-    const { title, participantLimit, status, mode, sourceLanguage } = request.body as {
-      title?: string;
-      participantLimit?: number;
-      status?: SessionStatus;
-      mode?: SessionMode;
-      sourceLanguage?: string;
-    };
+    const expired = expireSessionIfNeeded(session);
+    const body: unknown = request.body;
+    if (!isRecord(body)) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_REQUEST', message: 'A valid session update is required' });
+    }
+
+    const title = body.title;
+    const participantLimit = body.participantLimit;
+    const status = body.status;
+    const mode = body.mode;
+    if (title !== undefined && (typeof title !== 'string' || !title.trim())) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_REQUEST', message: 'Session title must not be empty' });
+    }
+    if (participantLimit !== undefined
+      && (typeof participantLimit !== 'number' || !Number.isInteger(participantLimit) || participantLimit < 1)) {
+      return reply.code(400).send({ code: 'INVALID_PARTICIPANT_LIMIT', message: 'Participant limit must be a positive integer' });
+    }
+    if (status !== undefined && !isSessionStatus(status)) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_STATUS', message: 'Session status is not supported' });
+    }
+    if (mode !== undefined && !isSessionMode(mode)) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_MODE', message: 'Session mode is not supported' });
+    }
+
+    const nextMode = mode === undefined ? (session.mode ?? 'large_audience') : mode;
+    const nextLimit = participantLimit === undefined ? session.participantLimit : participantLimit;
+    if (nextMode === 'personal_two_way' && nextLimit > 2) {
+      return reply.code(400).send({ code: 'INVALID_PARTICIPANT_LIMIT', message: 'Two-person sessions cannot exceed two participants' });
+    }
+    if (session.participants.length > nextLimit) {
+      return reply.code(409).send({ code: 'SESSION_CAPACITY_BELOW_CURRENT', message: 'Participant limit cannot be lower than the current participant count' });
+    }
+    if (expired && status !== undefined && status !== 'ended') {
+      return reply.code(409).send({ code: 'SESSION_EXPIRED', message: 'Expired sessions cannot be reactivated' });
+    }
+    if (session.status === 'ended'
+      && status !== undefined
+      && status !== 'ended'
+      && status !== 'live') {
+      return reply.code(409).send({
+        code: 'INVALID_SESSION_TRANSITION',
+        message: 'Ended sessions may only be reactivated directly to live',
+      });
+    }
+
     if (title !== undefined) session.title = title;
     if (participantLimit !== undefined) session.participantLimit = participantLimit;
-    if (status !== undefined) session.status = status;
-    if (mode !== undefined) session.mode = mode;
-    if (sourceLanguage !== undefined) session.sourceLanguage = sourceLanguage;
+    const modeChanged = mode !== undefined && mode !== (session.mode ?? 'large_audience');
+    if (mode !== undefined) {
+      session.mode = mode;
+      if (modeChanged) {
+        for (const participant of session.participants) {
+          participant.role = participant.isHost
+            ? 'organizer'
+            : mode === 'personal_two_way' ? 'speaker' : 'attendee';
+        }
+      }
+    }
+    if (status !== undefined) {
+      const previousStatus = session.status;
+      if (status === 'ended') {
+        endSessionLifecycle(session);
+      } else {
+        if (status !== previousStatus) {
+          if (status === 'live') resetSessionTurnState(session);
+          else clearSessionTurnState(session.id);
+        }
+        session.status = status;
+      }
+    }
+    if (modeChanged) {
+      if (session.status === 'live') resetSessionTurnState(session);
+      else clearSessionTurnState(session.id);
+    }
     adminSessions.set(session.id, session);
-    persistAdminSessions();
-    appendAudit({ action: 'session.updated', sessionId: session.id });
+    recordSessionHistory(session);
     return reply.send(session);
   });
+
+  app.post<{ Params: { sessionId: string } }>(
+    '/api/admin/sessions/:sessionId/end',
+    async (request, reply) => {
+      if (!requireAdmin(request, reply)) return;
+      const session = findSessionById(request.params.sessionId);
+      if (!session) {
+        return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
+      }
+
+      expireSessionIfNeeded(session);
+      endSessionLifecycle(session);
+      if ('title' in session) {
+        adminSessions.set(session.id, session);
+      } else {
+        sessions.set(session.id, session);
+      }
+      recordSessionHistory(session);
+      return reply.send(session);
+    },
+  );
+
+  app.delete<{ Params: { sessionId: string; participantId: string } }>(
+    '/api/admin/sessions/:sessionId/participants/:participantId',
+    async (request, reply) => {
+      if (!requireAdmin(request, reply)) return;
+
+      const result = removeSessionParticipant(request.params.sessionId, request.params.participantId);
+      if (!result.ok) {
+        if (result.code === 'SESSION_NOT_FOUND') {
+          return reply.code(404).send({ code: result.code, message: result.message });
+        }
+        if (result.code === 'PARTICIPANT_NOT_IN_SESSION') {
+          return reply.code(404).send({ code: result.code, message: result.message });
+        }
+        return reply.code(409).send({ code: result.code, message: result.message });
+      }
+
+      return reply.send({ event: result.event });
+    },
+  );
 
   // DELETE /api/admin/sessions/:id – delete
   app.delete<{ Params: { id: string } }>('/api/admin/sessions/:id', async (request, reply) => {
@@ -111,8 +229,8 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
     }
     adminSessions.delete(request.params.id);
-    persistAdminSessions();
-    appendAudit({ action: 'session.deleted', sessionId: request.params.id });
+    sessionTurnStates.delete(request.params.id);
+    removeSessionHistory(request.params.id);
     return reply.code(204).send();
   });
 
@@ -121,47 +239,63 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     '/api/sessions/:joinCode/join',
     async (request, reply) => {
       const { joinCode } = request.params;
-      const { displayName, targetLanguage } = request.body as { displayName: string; targetLanguage: string };
+      if (!/^[A-Z0-9]{6}$/i.test(joinCode)) {
+        return reply.code(400).send({ code: 'INVALID_SESSION_CODE', message: 'Session code must contain six letters or digits' });
+      }
 
-      // Find the session by joinCode
-      const session = Array.from(adminSessions.values()).find(s => s.joinCode === joinCode.toUpperCase());
+      const session = findSessionByJoinCode(joinCode);
       if (!session) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
 
-      if (session.participants.filter((participant) => !participant.isHost).length >= session.participantLimit) {
+      const expired = expireSessionIfNeeded(session);
+      if (expired) {
+        return reply.code(410).send({ code: 'SESSION_EXPIRED', message: 'Session has expired' });
+      }
+      if (session.status === 'ended') {
+        return reply.code(410).send({ code: 'SESSION_ENDED', message: 'Session has ended' });
+      }
+
+      const body: unknown = request.body;
+      if (!isRecord(body)) {
+        return reply.code(400).send({ code: 'INVALID_PARTICIPANT', message: 'Participant details are required' });
+      }
+      const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
+      const targetLanguage = typeof body.targetLanguage === 'string' ? body.targetLanguage.trim() : '';
+      if (!displayName || displayName.length > 40 || !targetLanguage) {
+        return reply.code(400).send({ code: 'INVALID_PARTICIPANT', message: 'Display name and target language are required' });
+      }
+
+      const duplicate = session.participants.some(participant =>
+        participant.displayName.trim().toLowerCase() === displayName.toLowerCase()
+        && participant.targetLanguage.trim().toLowerCase() === targetLanguage.toLowerCase(),
+      );
+      if (duplicate) {
+        return reply.code(409).send({ code: 'PARTICIPANT_ALREADY_JOINED', message: 'This participant is already in the session' });
+      }
+
+      const participantLimit = session.participantLimit
+        ?? (session.mode === 'large_audience' ? 500 : 2);
+      if (session.participants.length >= participantLimit) {
         return reply.code(409).send({ code: 'SESSION_FULL', message: 'Session has reached its participant limit' });
       }
 
-      const participant = {
+      const isHost = session.participants.length === 0;
+      const participant: Participant = {
         id: crypto.randomUUID(),
         displayName,
         targetLanguage,
-        isHost: false,
+        isHost,
+        role: isHost ? 'organizer' : session.mode === 'personal_two_way' ? 'speaker' : 'attendee',
       };
       session.participants.push(participant);
       if (session.status === 'connecting') session.status = 'live';
-      adminSessions.set(session.id, session);
-      persistAdminSessions();
-      appendAudit({ action: 'session.attendee_joined', sessionId: session.id, metadata: { language: targetLanguage } });
+      if ('title' in session) {
+        adminSessions.set(session.id, session);
+      } else {
+        sessions.set(session.id, session);
+      }
+      recordSessionHistory(session);
 
       return reply.send(session);
-    },
-  );
-
-  // Remove an attendee from the live participant list when they leave.
-  app.delete<{ Params: { sessionId: string; participantId: string } }>(
-    '/api/sessions/:sessionId/participants/:participantId',
-    async (request, reply) => {
-      const session = adminSessions.get(request.params.sessionId);
-      if (!session) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session not found' });
-      const participant = session.participants.find((candidate) => candidate.id === request.params.participantId);
-      if (!participant) return reply.code(404).send({ code: 'PARTICIPANT_NOT_FOUND', message: 'Participant not found' });
-      if (participant.isHost) return reply.code(400).send({ code: 'HOST_CANNOT_LEAVE', message: 'The organizer cannot leave this session.' });
-
-      session.participants = session.participants.filter((candidate) => candidate.id !== participant.id);
-      if (session.participants.every((candidate) => candidate.isHost) && session.status === 'live') session.status = 'connecting';
-      persistAdminSessions();
-      appendAudit({ action: 'session.attendee_left', sessionId: session.id, metadata: { participantId: participant.id } });
-      return reply.code(204).send();
     },
   );
 }

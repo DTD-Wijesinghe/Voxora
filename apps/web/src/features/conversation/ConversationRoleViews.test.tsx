@@ -77,4 +77,17 @@ describe('conversation role previews', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Turn on microphone' }));
     expect(onToggleMicrophone).toHaveBeenCalledOnce();
   });
+
+  it('accepts explicit parent upload permission in a role view', () => {
+    const onUpload = vi.fn().mockResolvedValue(undefined);
+    render(
+      <OrganizerConversationView
+        {...sharedProps}
+        qaUpload={{ canUpload: true, onUpload }}
+      />,
+    );
+
+    expect(screen.getByLabelText('Select a Q&A file')).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Upload file' })).toBeDisabled();
+  });
 });

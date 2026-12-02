@@ -102,8 +102,9 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
       let current: LiveSession | undefined;
       let resumeHandle: string | undefined;
       const pendingAudio: ArrayBuffer[] = [];
+      const providerSessionMode = sessionMode === 'sinhala' ? 'sinhala' : 'mix';
       const inputLanguageCodes = sourceLanguage
-        ? sessionMode === 'sinhala'
+        ? providerSessionMode === 'sinhala'
           ? ['si']
           : [...new Set([sourceLanguage, 'si', 'en', 'ta', 'es', 'fr', 'de', 'ja'])]
         : undefined;
@@ -149,7 +150,7 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
             config: {
               responseModalities: [Modality.AUDIO],
               systemInstruction: {
-                parts: [{ text: transcriptionInstruction(sessionMode, sourceLanguage) }],
+                parts: [{ text: transcriptionInstruction(providerSessionMode, sourceLanguage) }],
               },
               inputAudioTranscription: inputLanguageCodes ? { languageCodes: inputLanguageCodes } : {},
               outputAudioTranscription: {},
