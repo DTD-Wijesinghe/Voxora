@@ -23,6 +23,7 @@ await registerAdminRoutes(app);
 await registerAudioRoutes(app);
 
 const health = async () => ({ status: 'ok', service: 'voxora-api' });
+app.get('/', async () => ({ service: 'voxora-api', status: 'ok', health: '/health' }));
 app.get('/health', health);
 app.get('/api/health', health);
 
