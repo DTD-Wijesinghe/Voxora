@@ -326,8 +326,9 @@ describe('reconnecting', () => {
   it('clears buffered audio when the provider is closed during reconnect', async () => {
     const gemini = fakeGemini();
     const { session } = await startSession(gemini);
-    let resolveReconnect!: (next: LiveSession) => void;
-    gemini.connect.mockImplementationOnce(() => new Promise<LiveSession>((resolve) => {
+    const replacement = { sendRealtimeInput: vi.fn(), close: vi.fn() };
+    let resolveReconnect!: (next: typeof replacement) => void;
+    gemini.connect.mockImplementationOnce(() => new Promise<typeof replacement>((resolve) => {
       resolveReconnect = resolve;
     }));
 
@@ -336,7 +337,6 @@ describe('reconnecting', () => {
     await session.sendAudio(new Uint8Array([1, 2]).buffer);
     await session.close();
 
-    const replacement = { sendRealtimeInput: vi.fn(), close: vi.fn() } as LiveSession & { sendRealtimeInput: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> };
     resolveReconnect(replacement);
     await flush();
 
