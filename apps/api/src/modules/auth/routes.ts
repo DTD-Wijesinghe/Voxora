@@ -53,7 +53,7 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
     const auth = issueToken({
       role,
       email: normalizedEmail,
-      displayName: role === 'admin' ? 'Voxora Administrator' : (registeredUser?.displayName || displayName?.trim() || normalizedEmail.split('@')[0] || 'Voxora User'),
+      displayName: role === 'admin' ? 'BhashaX Administrator' : (registeredUser?.displayName || displayName?.trim() || normalizedEmail.split('@')[0] || 'BhashaX User'),
     });
     appendAudit({ action: 'auth.login', email: normalizedEmail, metadata: { role } });
     return reply.send(auth);

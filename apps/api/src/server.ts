@@ -22,8 +22,8 @@ await registerSessionRoutes(app);
 await registerAdminRoutes(app);
 await registerAudioRoutes(app);
 
-const health = async () => ({ status: 'ok', service: 'voxora-api' });
-app.get('/', async () => ({ service: 'voxora-api', status: 'ok', health: '/health' }));
+const health = async () => ({ status: 'ok', service: 'bhashax-api' });
+app.get('/', async () => ({ service: 'bhashax-api', status: 'ok', health: '/health' }));
 app.get('/health', health);
 app.get('/api/health', health);
 
