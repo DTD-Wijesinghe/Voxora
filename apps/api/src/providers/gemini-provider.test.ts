@@ -287,3 +287,44 @@ describe('readGeminiOptions', () => {
     expect(readGeminiOptions({ GEMINI_AUTH: 'api-key', GEMINI_API_KEY: 'k', GEMINI_LIVE_MODEL: 'm' }).model).toBe('m');
   });
 });
+
+
+describe('reconnect with buffered audio', () => {
+  /** Gemini announces goAway while audio is buffered, and the second connection rejects audio. */
+  async function reconnectWhereSecondConnectionRejectsAudio() {
+    const sessions: { sendRealtimeInput: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> }[] = [];
+    const callbacks: LiveCallbacks[] = [];
+    const connect = vi.fn(async (params: LiveConnectParameters) => {
+      const session = { sendRealtimeInput: vi.fn(), close: vi.fn() };
+      if (sessions.length === 1) {
+        session.sendRealtimeInput.mockImplementation(() => {
+          throw new Error('socket closed');
+        });
+      }
+      sessions.push(session);
+      callbacks.push(params.callbacks);
+      return session;
+    });
+    const provider = createGeminiTranslationProvider({ connect, reconnectDelayMs: 0 });
+    const session = await provider.start({ targetLanguage: 'es', onEvent: () => {} });
+
+    callbacks[0]?.onmessage({ goAway: {} } as LiveServerMessage);
+    await session.sendAudio(new Uint8Array([1, 2, 3, 4]).buffer); // buffered while reconnecting
+    await vi.waitFor(() => expect(sessions).toHaveLength(3));
+    return sessions;
+  }
+
+  it('closes a reconnected session that rejected the buffered audio', async () => {
+    const sessions = await reconnectWhereSecondConnectionRejectsAudio();
+    expect(sessions[1]?.close).toHaveBeenCalled();
+  });
+
+  it('keeps the buffered audio and delivers it on the next connection', async () => {
+    const sessions = await reconnectWhereSecondConnectionRejectsAudio();
+    await vi.waitFor(() =>
+      expect(sessions[2]?.sendRealtimeInput).toHaveBeenCalledWith({
+        audio: { data: 'AQIDBA==', mimeType: 'audio/pcm;rate=16000' },
+      }),
+    );
+  });
+});

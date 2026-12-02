@@ -169,10 +169,14 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
         );
       }
 
-      function send(pcm16: ArrayBuffer): void {
-        current?.sendRealtimeInput({
+            function sendTo(target: LiveSession | undefined, pcm16: ArrayBuffer): void {
+        target?.sendRealtimeInput({
           audio: { data: Buffer.from(pcm16).toString('base64'), mimeType: INPUT_AUDIO_MIME_TYPE },
         });
+      }
+
+      function send(pcm16: ArrayBuffer): void {
+        sendTo(current, pcm16);
       }
 
       function end(code: ProviderErrorCode): void {
@@ -217,9 +221,27 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
               return;
             }
             // Gemini's setupComplete message on the new connection reports `live`.
+                       // Deliver the audio buffered meanwhile. If the new connection rejects it,
+            // keep the audio, close that connection and let the next attempt retry.
+            const backlog = pendingAudio.splice(0);
+            try {
+              for (const chunk of backlog) sendTo(session, chunk);
+            } catch (sendError) {
+              pendingAudio.unshift(...backlog);
+              if (pendingAudio.length > maxBufferedChunks) {
+                pendingAudio.splice(0, pendingAudio.length - maxBufferedChunks);
+              }
+              generation += 1;
+              try {
+                session.close();
+              } catch {
+                // The connection may already be gone.
+              }
+              throw sendError;
+            }
+            // Gemini's setupComplete message on the new connection reports `live`.
             current = session;
             reconnecting = false;
-            for (const chunk of pendingAudio.splice(0)) send(chunk);
             return;
           } catch (error) {
             lastCode = toProviderError(error).code;
