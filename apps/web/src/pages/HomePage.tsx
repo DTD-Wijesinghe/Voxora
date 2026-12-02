@@ -23,7 +23,7 @@ export function HomePage({ onJoin, onLogin }: HomePageProps) {
           <div className="hero__note"><span className="secure-icon">◈</span> Private by design. No audio stored by default.</div>
         </div>
         <div className="hero__badge-stage">
-          <img className="hero__badge" src="/voxora-logo.png" alt="BhashaX - Live Voice Translation" />
+          <img className="hero__badge" src="/bhashax-logo.png" alt="BhashaX - Live Voice Translation" />
         </div>
       </main>
       <footer className="landing-footer"><span>Built for meaningful conversations</span><span>Two voices. One understanding.</span></footer>
