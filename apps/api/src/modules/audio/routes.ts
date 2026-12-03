@@ -1,11 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import { createTranslationProvider } from '../../providers/index.js';
+import { createLanguageFanout, type LanguageFanout } from '../../providers/fanout.js';
 import { findSessionById } from '../sessions/store.js';
 
-interface AudioPeer { socket: any; participantId: string; isHost: boolean; provider: Awaited<ReturnType<ReturnType<typeof createTranslationProvider>['start']>>; }
+interface AudioPeer { socket: any; participantId: string; isHost: boolean; provider?: Awaited<ReturnType<ReturnType<typeof createTranslationProvider>['start']>>; largeAudienceListener?: boolean; }
 interface AudioHello { type: 'audio_session_hello'; protocol: 'voxora-audio-v1'; sessionId: string; participantId: string; targetLanguage: string; sourceLanguage?: string; sessionMode?: 'sinhala' | 'mix'; }
 
-interface AudioRoom { peers: Set<AudioPeer>; sourceCaptionPeerId?: string; }
+interface AudioRoom { peers: Set<AudioPeer>; sourceCaptionPeerId?: string; fanout?: LanguageFanout; }
 
 const rooms = new Map<string, AudioRoom>();
 const MAGIC = [0x56, 0x4f, 0x58, 0x31];
@@ -38,9 +39,13 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
         const room = rooms.get(roomId);
         room?.peers.delete(peer);
         if (room?.sourceCaptionPeerId === peer.participantId) room.sourceCaptionPeerId = undefined;
-        if (room && room.peers.size === 0) rooms.delete(roomId);
+        if (room?.fanout && peer.largeAudienceListener) await room.fanout.removeListener(peer.participantId);
+        if (room && room.peers.size === 0) {
+          await room.fanout?.close();
+          rooms.delete(roomId);
+        }
       }
-      await peer?.provider.close().catch(() => undefined);
+      await peer?.provider?.close().catch(() => undefined);
     };
 
     async function handleMessage(raw: Buffer): Promise<void> {
@@ -57,13 +62,16 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
            if (!session || session.status === 'ended') throw new Error('Audio session is not authorized.');
            const participant = session.participants.find((candidate) => candidate.id === hello.participantId);
            if (!participant && !legacyAdminHost) throw new Error('Audio session participant is not authorized.');
-           const participantIsHost = participant?.isHost ?? legacyAdminHost;
+          const participantIsHost = participant?.isHost ?? legacyAdminHost;
           const sourceLanguage = session.mode === 'sinhala' ? 'si' : (hello.sourceLanguage ?? session.sourceLanguage ?? 'si');
-          const provider = await createTranslationProvider().start({
-            targetLanguage: hello.targetLanguage,
-            sourceLanguage,
-            sessionMode: session.mode ?? hello.sessionMode ?? 'mix',
-            onEvent: (event) => {
+          const largeAudience = session.mode === 'large_audience';
+          const provider = largeAudience && !participantIsHost
+            ? undefined
+            : await createTranslationProvider().start({
+              targetLanguage: hello.targetLanguage,
+              sourceLanguage,
+              sessionMode: session.mode ?? hello.sessionMode ?? 'mix',
+              onEvent: (event) => {
               if (event.type === 'audio') sendJson(socket, { type: 'audio', sequence: event.sequence, sampleRate: event.sampleRate, pcm16: toBase64(event.pcm16) });
               else if (event.type === 'input_transcript') {
                 const caption = { type: 'transcript', direction: 'source' as const, text: event.text, final: event.final };
@@ -84,30 +92,69 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
               }
               else if (event.type === 'output_transcript') sendJson(socket, { type: 'transcript', direction: 'translated', text: event.text, final: event.final });
               else sendJson(socket, event);
-            },
-          });
+              },
+            });
            const currentRoomId = session.id;
            roomId = currentRoomId;
-           peer = { socket, participantId: hello.participantId, isHost: participant?.isHost ?? legacyAdminHost, provider };
+           const isHost = participant?.isHost ?? legacyAdminHost;
            const room = rooms.get(currentRoomId) ?? { peers: new Set<AudioPeer>() };
-          room.peers.add(peer);
+           if (largeAudience && !isHost) {
+             if (!room.fanout) {
+               room.fanout = createLanguageFanout(createTranslationProvider(), {
+                 sourceLanguage,
+                 sessionMode: session.mode,
+                 onSourceEvent: (sourceEvent) => {
+                   const caption = { type: 'transcript', direction: 'source' as const, text: sourceEvent.text, final: sourceEvent.final };
+                   for (const attendee of room.peers) if (attendee.isHost) sendJson(attendee.socket, caption);
+                 },
+               });
+             }
+             await room.fanout.addListener({
+               id: hello.participantId,
+               language: hello.targetLanguage,
+               onEvent: (event) => {
+                 if (event.type === 'audio') sendJson(socket, { type: 'audio', sequence: event.sequence, sampleRate: event.sampleRate, pcm16: toBase64(event.pcm16) });
+                 else if (event.type === 'input_transcript') sendJson(socket, { type: 'transcript', direction: 'source', text: event.text, final: event.final });
+                 else if (event.type === 'output_transcript') sendJson(socket, { type: 'transcript', direction: 'translated', text: event.text, final: event.final });
+                 else sendJson(socket, event);
+               },
+             });
+           }
+           peer = {
+             socket,
+             participantId: hello.participantId,
+             isHost,
+             provider: largeAudience && !isHost ? undefined : provider,
+             largeAudienceListener: largeAudience && !isHost,
+           };
+           room.peers.add(peer);
            rooms.set(currentRoomId, room);
           sendJson(socket, { type: 'audio_session_ready', protocol: 'voxora-audio-v1' });
           return;
         }
 
         const room = roomId ? rooms.get(roomId) : undefined;
-        const recipients = room ? Array.from(room.peers).filter((candidate) => candidate !== peer) : [];
+        if (room?.fanout && peer.isHost) {
+          if (raw[0] === 0x7b) {
+            const control = JSON.parse(raw.toString()) as { type?: string };
+            if (control.type !== 'audio_stream_end') throw new Error('Invalid audio control message.');
+            return;
+          }
+          const frame = decodeInputFrame(raw);
+          await room.fanout.sendAudio(frame.pcm16);
+          return;
+        }
+        const recipients = room ? Array.from(room.peers).filter((candidate) => candidate !== peer && candidate.provider) : [];
         // In a one-person local test, loop the audio back so the complete path can be verified.
         const targets = recipients.length > 0 ? recipients : [peer];
         if (raw[0] === 0x7b) {
           const control = JSON.parse(raw.toString()) as { type?: string };
           if (control.type !== 'audio_stream_end') throw new Error('Invalid audio control message.');
-          await Promise.all(targets.map((target) => target.provider.endAudioStream?.()));
+          await Promise.all(targets.map((target) => target.provider?.endAudioStream?.()));
           return;
         }
         const frame = decodeInputFrame(raw);
-        await Promise.all(targets.map((target) => target.provider.sendAudio(frame.pcm16)));
+        await Promise.all(targets.map((target) => target.provider!.sendAudio(frame.pcm16)));
       } catch (error) {
         app.log.warn({ err: error }, 'Audio WebSocket session closed after a protocol/provider error.');
         sendJson(socket, { type: 'error', code: 'AUDIO_SESSION_ERROR', message: error instanceof Error ? error.message : 'Audio session failed.' });
