@@ -251,12 +251,14 @@ export class AudioSessionController {
   private waitForHandshake(generation: number): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const check = () => {
-        if (!this.isCurrent(generation)) {
+        if (this.state === 'ERROR' && this.lastError !== null) {
+          reject(new Error(this.lastError));
+        } else if (this.connectionState === 'CLOSED') {
+          reject(new Error('Audio session closed before handshake completed.'));
+        } else if (!this.isCurrent(generation)) {
           reject(new Error('Audio session start was cancelled.'));
         } else if (this.handshakeComplete) {
           resolve();
-        } else if (this.connectionState === 'CLOSED') {
-          reject(new Error('Audio session closed before handshake completed.'));
         } else {
           setTimeout(check, 0);
         }
@@ -314,6 +316,35 @@ export class AudioSessionController {
   }
 
   private handleMessage(message: AudioTransportMessage): void {
+    if (typeof message === 'string') {
+      try {
+        const parsed = JSON.parse(message) as {
+          type?: string;
+          code?: string;
+          message?: string;
+          direction?: 'source' | 'translated';
+          text?: string;
+          final?: boolean;
+        };
+        if (parsed.type === 'error') {
+          const messageText = parsed.message?.trim() || 'The audio session was rejected by the server.';
+          this.setState('ERROR');
+          this.reportError(new Error(messageText));
+          return;
+        }
+        if (!this.handshakeComplete && parsed.type === 'audio_session_ready') {
+          this.handshakeComplete = true;
+          this.publishDiagnostics();
+          return;
+        }
+        if (this.handshakeComplete && parsed.type === 'transcript' && parsed.direction && parsed.text) {
+          this.onTranscript?.({ direction: parsed.direction, text: parsed.text, final: parsed.final ?? true });
+          return;
+        }
+      } catch {
+        // Ignore non-JSON control frames.
+      }
+    }
     if (!this.handshakeComplete && this.isHandshakeComplete(message)) {
       this.handshakeComplete = true;
       this.publishDiagnostics();
@@ -321,18 +352,6 @@ export class AudioSessionController {
     }
     if (!this.handshakeComplete) {
       return;
-    }
-
-    if (typeof message === 'string') {
-      try {
-        const parsed = JSON.parse(message) as { type?: string; direction?: 'source' | 'translated'; text?: string; final?: boolean };
-        if (parsed.type === 'transcript' && parsed.direction && parsed.text) {
-          this.onTranscript?.({ direction: parsed.direction, text: parsed.text, final: parsed.final ?? true });
-          return;
-        }
-      } catch {
-        // Ignore non-JSON control frames after the handshake.
-      }
     }
 
     try {

@@ -80,17 +80,27 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     const joinCode = createUniqueJoinCode();
     const qrUrl = `${webOrigin}/join?code=${joinCode}`;
     const now = new Date();
+    const sourceLanguage = typeof body.sourceLanguage === 'string' && body.sourceLanguage.trim()
+      ? body.sourceLanguage.trim()
+      : 'en';
     const session: AdminSession = {
       id,
       title,
       joinCode,
-      status: 'connecting',
+      status: 'live',
       participantLimit,
-      participants: [],
+      participants: [{
+        id: `organizer-${id}`,
+        displayName: 'Organizer',
+        targetLanguage: sourceLanguage,
+        isHost: true,
+        role: 'organizer',
+      }],
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + expiresInMinutes * 60 * 1000).toISOString(),
       qrUrl,
       mode,
+      sourceLanguage,
     };
     adminSessions.set(id, session);
     recordSessionHistory(session);
@@ -274,11 +284,16 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
 
       const participantLimit = session.participantLimit
         ?? (session.mode === 'large_audience' ? 500 : 2);
-      if (session.participants.length >= participantLimit) {
+      const isAdminSession = 'title' in session;
+      const audienceCount = session.participants.filter((participant) => !participant.isHost).length;
+      const occupiedCapacity = !isAdminSession || session.mode === 'personal_two_way'
+        ? session.participants.length
+        : audienceCount;
+      if (occupiedCapacity >= participantLimit) {
         return reply.code(409).send({ code: 'SESSION_FULL', message: 'Session has reached its participant limit' });
       }
 
-      const isHost = session.participants.length === 0;
+      const isHost = !('title' in session) && session.participants.length === 0;
       const participant: Participant = {
         id: crypto.randomUUID(),
         displayName,

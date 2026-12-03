@@ -49,9 +49,15 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
           const hello = JSON.parse(raw.toString()) as Partial<AudioHello>;
           if (hello.type !== 'audio_session_hello' || hello.protocol !== 'voxora-audio-v1' || !hello.sessionId || !hello.participantId || !hello.targetLanguage) throw new Error('Invalid audio handshake.');
            const session = findSessionById(hello.sessionId);
-          if (!session || session.status === 'ended' || !session.participants.some((participant) => participant.id === hello.participantId)) throw new Error('Audio session is not authorized.');
-          const participant = session.participants.find((candidate) => candidate.id === hello.participantId);
-          if (!participant) throw new Error('Audio session participant is not authorized.');
+           const legacyAdminHost = Boolean(
+             session
+             && 'title' in session
+             && (hello.participantId === session.id || hello.participantId === `organizer-${session.id}`),
+           );
+           if (!session || session.status === 'ended') throw new Error('Audio session is not authorized.');
+           const participant = session.participants.find((candidate) => candidate.id === hello.participantId);
+           if (!participant && !legacyAdminHost) throw new Error('Audio session participant is not authorized.');
+           const participantIsHost = participant?.isHost ?? legacyAdminHost;
           const sourceLanguage = session.mode === 'sinhala' ? 'si' : (hello.sourceLanguage ?? session.sourceLanguage ?? 'si');
           const provider = await createTranslationProvider().start({
             targetLanguage: hello.targetLanguage,
@@ -64,12 +70,12 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
                 sendJson(socket, caption);
                 // Gemini transcription is produced by attendee translation providers.
                 // Forward one provider's source line to organizer sockets as well.
-                if (!participant.isHost) {
+                 if (!participantIsHost) {
                   const room = roomId ? rooms.get(roomId) : undefined;
                   if (room && (!room.sourceCaptionPeerId || !Array.from(room.peers).some((candidate) => candidate.participantId === room.sourceCaptionPeerId))) {
-                    room.sourceCaptionPeerId = participant.id;
+                     room.sourceCaptionPeerId = hello.participantId;
                   }
-                   if (room?.sourceCaptionPeerId === participant.id) {
+                    if (room && room.sourceCaptionPeerId === hello.participantId) {
                      for (const organizer of room.peers) {
                       if (organizer.isHost) sendJson(organizer.socket, caption);
                     }
@@ -82,7 +88,7 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
           });
            const currentRoomId = session.id;
            roomId = currentRoomId;
-          peer = { socket, participantId: hello.participantId, isHost: participant.isHost, provider };
+           peer = { socket, participantId: hello.participantId, isHost: participant?.isHost ?? legacyAdminHost, provider };
            const room = rooms.get(currentRoomId) ?? { peers: new Set<AudioPeer>() };
           room.peers.add(peer);
            rooms.set(currentRoomId, room);

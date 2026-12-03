@@ -15,6 +15,19 @@ export type { CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionStatu
 export const sessions = new Map<string, Session>();
 export const adminSessions = new Map<string, AdminSession>();
 
+function ensureAdminOrganizer(session: AdminSession): AdminSession {
+  if (session.participants.some((participant) => participant.isHost)) return session;
+  session.participants.unshift({
+    id: `organizer-${session.id}`,
+    displayName: 'Organizer',
+    targetLanguage: session.sourceLanguage ?? 'en',
+    isHost: true,
+    role: 'organizer',
+  });
+  adminSessions.set(session.id, session);
+  return session;
+}
+
 export interface SessionHistoryFilters {
   status?: SessionHistoryEntry['status'];
   sessionType?: SessionHistoryEntry['sessionType'];
@@ -168,7 +181,10 @@ export function expireSessionIfNeeded(session: Session | AdminSession, now = Dat
 }
 
 export function findSessionById(sessionId: string): Session | AdminSession | undefined {
-  return sessions.get(sessionId) ?? adminSessions.get(sessionId);
+  const session = sessions.get(sessionId);
+  if (session) return session;
+  const adminSession = adminSessions.get(sessionId);
+  return adminSession ? ensureAdminOrganizer(adminSession) : undefined;
 }
 
 function roleForParticipant(participant: Participant, session: Session | AdminSession): ParticipantRole {
@@ -467,7 +483,8 @@ export function createUniqueJoinCode(): string {
 
 export function findSessionByJoinCode(joinCode: string): Session | AdminSession | undefined {
   const normalizedJoinCode = joinCode.toUpperCase();
-  return [...sessions.values(), ...adminSessions.values()].find(
-    session => session.joinCode === normalizedJoinCode,
-  );
+  const regularSession = [...sessions.values()].find(session => session.joinCode === normalizedJoinCode);
+  if (regularSession) return regularSession;
+  const adminSession = [...adminSessions.values()].find(session => session.joinCode === normalizedJoinCode);
+  return adminSession ? ensureAdminOrganizer(adminSession) : undefined;
 }

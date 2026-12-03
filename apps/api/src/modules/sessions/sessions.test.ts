@@ -734,7 +734,7 @@ describe('session lifecycle routes', () => {
       participantLimit: 30,
       createdAt: session.createdAt,
       endedAt: updated.endedAt,
-      participants: [],
+      participants: [{ id: `organizer-${session.id}`, role: 'organizer' }],
     });
 
     const legacyAdminSession: AdminSession = {
@@ -753,9 +753,7 @@ describe('session lifecycle routes', () => {
 
   it('clears an active turn and keeps history consistent when an admin ends a session', async () => {
     const created = await createAdminSession({ title: 'Town Hall', participantLimit: 25 });
-    const adminSession = created.json() as AdminSession;
-    const joined = await join(adminSession.joinCode, 'Organizer');
-    const session = joined.json() as AdminSession;
+    const session = created.json() as AdminSession;
     const participant = session.participants[0]!;
     const startedAt = new Date().toISOString();
     expect(startSpeakerTurn(session.id, participant.id, startedAt).ok).toBe(true);
@@ -921,11 +919,9 @@ describe('session lifecycle routes', () => {
       mode: 'personal_two_way',
     });
     const initialSession = created.json() as AdminSession;
-    const organizerJoin = await join(initialSession.joinCode, 'Organizer', 'en');
-    const afterOrganizerJoin = organizerJoin.json() as AdminSession;
     const speakerJoin = await join(initialSession.joinCode, 'Speaker', 'es');
     const session = speakerJoin.json() as AdminSession;
-    const organizer = afterOrganizerJoin.participants[0]!;
+    const organizer = initialSession.participants[0]!;
     const speaker = session.participants[1]!;
 
     expect(startSpeakerTurn(session.id, organizer.id, new Date(Date.now() - 1_000).toISOString()).ok).toBe(true);
@@ -1022,8 +1018,9 @@ describe('session lifecycle routes', () => {
 
   it('updates participant roles and turn eligibility when an admin changes session mode', async () => {
     const created = await createAdminSession({ title: 'Town Hall', participantLimit: 2 });
-    const session = (await join((created.json() as AdminSession).joinCode, 'Organizer')).json() as AdminSession;
-    const joined = (await join(session.joinCode, 'Guest')).json() as AdminSession;
+    const createdSession = created.json() as AdminSession;
+    const joined = (await join(createdSession.joinCode, 'Guest')).json() as AdminSession;
+    const session = joined;
     const guest = joined.participants[1]!;
 
     const changedToTwoWay = await app.inject({
@@ -1392,7 +1389,7 @@ describe('session lifecycle routes', () => {
     expect((await join(session.joinCode, 'Attendee Two')).statusCode).toBe(200);
     const full = await join(session.joinCode, 'Attendee Three');
     expect(full.statusCode).toBe(409);
-    expect(adminSessions.get(session.id)?.participants).toHaveLength(2);
+    expect(adminSessions.get(session.id)?.participants).toHaveLength(3);
   });
 
   it('validates modes and two-person limits when creating admin sessions', async () => {
