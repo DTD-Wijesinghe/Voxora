@@ -2,6 +2,7 @@ import type { Session } from '@voxora/contracts';
 import { AudioToggleControl, type AudioControlBinding } from '../../components/AudioToggleControl';
 import { CaptionsPanel } from '../../components/CaptionsPanel';
 import { LanguageSelector } from '../../components/LanguageSelector';
+import { OrganizerVideoPanel, type OrganizerVideoSource } from '../../components/OrganizerVideoPanel';
 import { ParticipantList } from '../../components/ParticipantList';
 import { QaFileUpload, type QaFileUploadProps } from '../../components/QaFileUpload';
 import {
@@ -20,6 +21,8 @@ interface SharedRoleViewProps {
   qaUpload?: QaFileUploadProps;
   microphoneControl?: AudioControlBinding;
   speakerControl?: AudioControlBinding;
+  organizerVideo?: OrganizerVideoSource;
+  organizerDisplayName?: string;
 }
 
 interface SpeakerRoleViewProps extends SharedRoleViewProps {
@@ -56,6 +59,8 @@ export function OrganizerConversationView({
   qaUpload,
   microphoneControl,
   speakerControl,
+  organizerVideo,
+  organizerDisplayName,
 }: SharedRoleViewProps) {
   return (
     <main className="conversation-layout conversation-role-layout">
@@ -66,6 +71,10 @@ export function OrganizerConversationView({
         </div>
         <SessionDetails session={session} />
         <ParticipantList participants={session.participants} />
+        <OrganizerVideoPanel
+          displayName={organizerDisplayName ?? session.participants.find((participant) => participant.role === 'organizer')?.displayName}
+          source={organizerVideo}
+        />
         <section className="side-panel__section" aria-labelledby="organizer-controls-title">
           <div className="section-heading">
             <h2 id="organizer-controls-title">Organizer controls</h2>

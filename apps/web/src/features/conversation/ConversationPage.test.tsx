@@ -3,6 +3,16 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Session, SessionEndedEvent } from '@voxora/contracts';
 import { ConversationPage } from './ConversationPage';
 
+vi.mock('../audio/audio-session-controller', () => ({
+  AudioSessionController: class {
+    start() {
+      return Promise.resolve();
+    }
+
+    stop() {}
+  },
+}));
+
 const session: Session = {
   id: 'session-1',
   joinCode: 'VOXORA',
@@ -23,6 +33,21 @@ describe('ConversationPage roles', () => {
 
     expect(screen.getByText('Organizer · input only')).toBeInTheDocument();
     expect(screen.getByText(/Voice input only/i)).toBeInTheDocument();
+  });
+
+  it('does not expose organizer video media in the attendee interface', () => {
+    const stream = { getTracks: () => [] } as unknown as MediaStream;
+    render(
+      <ConversationPage
+        session={session}
+        role="attendee"
+        organizerVideo={{ status: 'active', stream }}
+        onLeave={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByLabelText('Organizer video')).not.toBeInTheDocument();
+    expect(screen.queryByText('Organizer video is not available.')).not.toBeInTheDocument();
   });
 
   it('does not expose upload permission through the development role preview', () => {

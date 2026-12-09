@@ -5,6 +5,7 @@ import { CaptionsPanel } from '../../components/CaptionsPanel';
 import { QaFileUpload, type QaFileUploadProps } from '../../components/QaFileUpload';
 import { LanguageSelector } from '../../components/LanguageSelector';
 import { ParticipantList } from '../../components/ParticipantList';
+import { OrganizerVideoPanel, type OrganizerVideoSource } from '../../components/OrganizerVideoPanel';
 import { SessionEndedScreen } from '../../components/SessionEndedScreen';
 import { SessionStatus } from '../../components/SessionStatus';
 import { TranscriptDownloadButtons, type TranscriptDownloadOptions } from '../../components/TranscriptDownloadButtons';
@@ -23,6 +24,8 @@ interface ConversationPageProps {
   sessionEndedEvent?: SessionEndedEvent | null;
   transcriptDownloads?: TranscriptDownloadOptions;
   qaUpload?: QaFileUploadProps;
+  organizerVideo?: OrganizerVideoSource;
+  organizerDisplayName?: string;
 }
 
 const INITIAL_DIAGNOSTICS: AudioSessionDiagnostics['playback'] = {
@@ -41,6 +44,8 @@ export function ConversationPage({
   sessionEndedEvent,
   transcriptDownloads,
   qaUpload,
+  organizerVideo,
+  organizerDisplayName,
 }: ConversationPageProps) {
   const controller = useRef<AudioSessionController | null>(null);
   const [diagnostics, setDiagnostics] = useState<AudioSessionDiagnostics>({
@@ -59,6 +64,9 @@ export function ConversationPage({
     ? session.participants.find((participant) => participant.id === hostParticipantId)
     : session.participants.at(-1);
   const participantId = currentParticipant?.id ?? session.participants[0]?.id ?? session.id;
+  const organizerName = organizerDisplayName
+    ?? session.participants.find((participant) => participant.role === 'organizer')?.displayName
+    ?? session.participants.find((participant) => participant.isHost)?.displayName;
   const [language, setLanguage] = useState(currentParticipant?.targetLanguage ?? 'en');
   const sessionMode = session.mode ?? 'mix';
   const audioSessionMode = sessionMode === 'sinhala' ? 'sinhala' : 'mix';
@@ -219,10 +227,13 @@ export function ConversationPage({
           </div>
           <ParticipantList participants={session.participants} />
           {isHost ? (
-            <div className="side-panel__tip">
-              <span>✦</span>
-              <p>Organizer mode sends your voice to attendees. Audio playback is disabled for this view.</p>
-            </div>
+            <>
+              <OrganizerVideoPanel displayName={organizerName} source={organizerVideo} />
+              <div className="side-panel__tip">
+                <span>✦</span>
+                <p>Organizer mode sends your voice to attendees. Audio playback is disabled for this view.</p>
+              </div>
+            </>
           ) : (
             <>
               <div className="side-panel__section">
