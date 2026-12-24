@@ -34,17 +34,34 @@ export function applyTranscriptUpdate(captions: Caption[], update: TranscriptUpd
   const lastSingle = last?.kind === 'single' ? last : undefined;
   if (lastSingle?.direction === update.direction) {
     if (lastSingle.final && update.final && normalize(lastSingle.text) === normalize(text)) return captions;
-    if (!lastSingle.final) {
-      const merged: Caption = {
-        ...lastSingle,
+  }
+
+  // Source and translated events can be interleaved. Do not require the
+  // pending caption to be the global last item, otherwise a translated
+  // interim card leaves the original interim card behind when its final text
+  // arrives.
+  const pendingIndex = captions.reduce((found, caption, index) =>
+    caption.kind === 'single' && !caption.final && caption.direction === update.direction
+      ? index
+      : found,
+  -1);
+  if (pendingIndex >= 0) {
+    const pending = captions[pendingIndex];
+    if (!pending || pending.kind !== 'single') return captions;
+    const merged: Caption = {
+      ...pending,
         speakerName: update.speakerName,
         language: update.language,
-        text: mergeText(lastSingle.text, text),
+        text: mergeText(pending.text, text),
         final: update.final,
-      };
-      return [...captions.slice(0, -1), merged];
-    }
+    };
+    return captions
+      .filter((caption, index) =>
+        !(caption.kind === 'single' && !caption.final && caption.direction === update.direction && index !== pendingIndex),
+      )
+      .map((caption, index) => (caption === pending ? merged : caption));
   }
+
   const parts = update.final ? splitSentences(text) : [text];
   const next = parts.map((part, index) => ({
     id: crypto.randomUUID(),
