@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 
-export type TranscriptDownloadFormat = 'pdf' | 'docx';
+export type TranscriptDownloadFormat = 'txt' | 'pdf' | 'docx';
 
 export type TranscriptDownloadOption =
   | { status: 'available'; onDownload: () => Promise<void> }
@@ -19,8 +19,9 @@ interface TranscriptDownloadButtonsProps {
   downloads?: TranscriptDownloadOptions;
 }
 
-const formats: TranscriptDownloadFormat[] = ['pdf', 'docx'];
+const formats: TranscriptDownloadFormat[] = ['txt', 'pdf', 'docx'];
 const formatLabels: Record<TranscriptDownloadFormat, string> = {
+  txt: 'Text',
   pdf: 'PDF',
   docx: 'DOCX',
 };

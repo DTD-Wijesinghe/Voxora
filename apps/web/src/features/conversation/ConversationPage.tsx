@@ -193,13 +193,48 @@ export function ConversationPage({
   const attendeeAudioOn = diagnostics.state === 'LISTENING' && diagnostics.playback.state !== 'MUTED';
   const attendeeAudioLabel = attendeeAudioOn ? 'Audio ON' : 'Audio OFF';
   const effectiveQaUpload = import.meta.env.DEV ? undefined : qaUpload;
+  const effectiveTranscriptDownloads = useMemo<TranscriptDownloadOptions>(() => ({
+    ...transcriptDownloads,
+    txt: {
+      status: 'available',
+      onDownload: async () => {
+        const finalCaptions = captions.filter((caption) => caption.kind === 'paired' || caption.final);
+        const lines = [
+          'BhashaX session transcript',
+          `Session: ${session.joinCode}`,
+          ...(sessionTitle ? [`Title: ${sessionTitle}`] : []),
+          '',
+        ];
+        for (const caption of finalCaptions) {
+          if (caption.kind === 'paired') {
+            lines.push(`${caption.speakerName} | Original (${caption.original.language}): ${caption.original.text}`);
+            lines.push(`${caption.speakerName} | Translation (${caption.translated.language}): ${caption.translated.text}`);
+          } else {
+            const label = caption.direction === 'source' ? 'Original' : 'Translation';
+            lines.push(`${caption.speakerName} | ${label} (${caption.language}): ${caption.text}`);
+          }
+        }
+        if (finalCaptions.length === 0) lines.push('No completed captions were recorded.');
+
+        const blob = new Blob([`${lines.join('\n')}\n`], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `bhashax-${session.joinCode.toLowerCase()}-transcript.txt`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      },
+    },
+  }), [captions, session.joinCode, sessionTitle, transcriptDownloads]);
 
   if (sessionEnded) {
     return (
       <SessionEndedScreen
         sessionTitle={sessionTitle}
         onReturnHome={onLeave}
-        transcriptDownloads={transcriptDownloads}
+        transcriptDownloads={effectiveTranscriptDownloads}
       />
     );
   }
@@ -280,7 +315,7 @@ export function ConversationPage({
             </p>
           )}
           <CaptionsPanel captions={captions} />
-          <TranscriptDownloadButtons downloads={transcriptDownloads} />
+          <TranscriptDownloadButtons downloads={effectiveTranscriptDownloads} />
           <QaFileUpload {...(effectiveQaUpload ?? { canUpload: false })} />
           <div className="conversation-main__footer">
             {isHost
