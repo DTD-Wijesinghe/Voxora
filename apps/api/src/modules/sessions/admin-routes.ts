@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { isSessionMode, type Participant, type SessionType } from '@voxora/contracts';
+import { isSessionMode, type InputMode, type Participant, type SessionType } from '@voxora/contracts';
 import {
   adminSessions,
   clearSessionTurnState,
@@ -32,6 +32,10 @@ function isSessionStatus(value: unknown): value is SessionStatus {
 
 function isSessionType(value: unknown): value is SessionType {
   return value === 'broadcast' || value === 'two_way';
+}
+
+function isInputMode(value: unknown): value is InputMode {
+  return value === 'mix' || value === 'single';
 }
 
 function normalizedSessionType(body: Record<string, unknown>): SessionType {
@@ -123,6 +127,8 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
         targetLanguage: sourceLanguage,
         isHost: true,
         role: 'organizer',
+        inputMode: mode === 'sinhala' ? 'single' : 'mix',
+        sourceLanguage,
       }],
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + expiresInMinutes * 60 * 1000).toISOString(),
@@ -295,7 +301,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // POST /api/sessions/:joinCode/join – join by joinCode
-  app.post<{ Params: { joinCode: string }; Body: { displayName: string; targetLanguage: string } }>(
+  app.post<{ Params: { joinCode: string }; Body: { displayName: string; targetLanguage: string; inputMode?: InputMode; sourceLanguage?: string } }>(
     '/api/sessions/:joinCode/join',
     async (request, reply) => {
       const { joinCode } = request.params;
@@ -320,7 +326,11 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       }
       const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
       const targetLanguage = typeof body.targetLanguage === 'string' ? body.targetLanguage.trim() : '';
-      if (!displayName || displayName.length > 40 || !targetLanguage) {
+      const inputMode = body.inputMode === undefined ? (session.mode === 'sinhala' ? 'single' : 'mix') : body.inputMode;
+      const sourceLanguage = body.sourceLanguage === undefined
+        ? (session.sourceLanguage ?? 'en')
+        : typeof body.sourceLanguage === 'string' ? body.sourceLanguage.trim() : '';
+      if (!displayName || displayName.length > 40 || !targetLanguage || !sourceLanguage || !isInputMode(inputMode)) {
         return reply.code(400).send({ code: 'INVALID_PARTICIPANT', message: 'Display name and target language are required' });
       }
 
@@ -351,6 +361,8 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
         id: crypto.randomUUID(),
         displayName,
         targetLanguage,
+        inputMode,
+        sourceLanguage,
         isHost,
         role: isHost ? 'organizer' : isTwoWay && currentSpeakers < maxSpeakers - 1 ? 'speaker' : 'attendee',
       };

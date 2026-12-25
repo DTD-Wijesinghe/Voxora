@@ -1,10 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import { networkInterfaces } from 'os';
-import { isSessionMode, type CreateSessionRequest, type Session } from '@voxora/contracts';
+import { isSessionMode, type CreateSessionRequest, type InputMode, type Session } from '@voxora/contracts';
 import {
   adminSessions,
   createUniqueJoinCode,
   expireSessionIfNeeded,
+  leaveSessionParticipant,
   recordSessionHistory,
   sessions,
 } from './store.js';
@@ -44,6 +45,10 @@ export function getSessionWebOrigin(): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isInputMode(value: unknown): value is InputMode {
+  return value === 'mix' || value === 'single';
 }
 
 export async function registerSessionRoutes(app: FastifyInstance): Promise<void> {
@@ -91,6 +96,10 @@ export async function registerSessionRoutes(app: FastifyInstance): Promise<void>
         targetLanguage,
         isHost: true,
         role: 'organizer',
+        inputMode: body.inputMode === 'single' ? 'single' : 'mix',
+        sourceLanguage: typeof body.sourceLanguage === 'string' && body.sourceLanguage.trim()
+          ? body.sourceLanguage.trim()
+          : targetLanguage,
       }],
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
@@ -123,4 +132,55 @@ export async function registerSessionRoutes(app: FastifyInstance): Promise<void>
 
     return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session was not found' });
   });
+
+  app.delete<{ Params: { sessionId: string; participantId: string } }>(
+    '/api/sessions/:sessionId/participants/:participantId',
+    async (request, reply) => {
+      const result = leaveSessionParticipant(request.params.sessionId, request.params.participantId);
+      if (!result.ok) {
+        if (result.code === 'SESSION_NOT_FOUND' || result.code === 'PARTICIPANT_NOT_IN_SESSION') {
+          return reply.code(404).send({ code: result.code, message: result.message });
+        }
+        return reply.code(409).send({ code: result.code, message: result.message });
+      }
+      return reply.send({ event: result.event });
+    },
+  );
+
+  app.patch<{ Params: { sessionId: string; participantId: string }; Body: { targetLanguage?: string; inputMode?: InputMode; sourceLanguage?: string } }>(
+    '/api/sessions/:sessionId/participants/:participantId',
+    async (request, reply) => {
+      const session = sessions.get(request.params.sessionId) ?? adminSessions.get(request.params.sessionId);
+      if (!session) return reply.code(404).send({ code: 'SESSION_NOT_FOUND', message: 'Session was not found' });
+      if (expireSessionIfNeeded(session) || session.status === 'ended') {
+        return reply.code(410).send({ code: 'SESSION_ENDED', message: 'Session has ended' });
+      }
+      const participant = session.participants.find(candidate => candidate.id === request.params.participantId);
+      if (!participant) return reply.code(404).send({ code: 'PARTICIPANT_NOT_IN_SESSION', message: 'Participant does not belong to this session' });
+      const body: unknown = request.body;
+      if (!isRecord(body)) return reply.code(400).send({ code: 'INVALID_PARTICIPANT', message: 'Participant preferences are required' });
+      if (body.targetLanguage !== undefined && (typeof body.targetLanguage !== 'string' || !body.targetLanguage.trim())) {
+        return reply.code(400).send({ code: 'INVALID_LANGUAGE', message: 'Listening language must not be empty' });
+      }
+      if (body.inputMode !== undefined && !isInputMode(body.inputMode)) {
+        return reply.code(400).send({ code: 'INVALID_INPUT_MODE', message: 'Speaking mode must be mix or single' });
+      }
+      if (body.sourceLanguage !== undefined && (typeof body.sourceLanguage !== 'string' || !body.sourceLanguage.trim())) {
+        return reply.code(400).send({ code: 'INVALID_LANGUAGE', message: 'Speaking language must not be empty' });
+      }
+      if (body.targetLanguage !== undefined) participant.targetLanguage = body.targetLanguage.trim();
+      if (body.inputMode !== undefined) participant.inputMode = body.inputMode;
+      if (body.sourceLanguage !== undefined) participant.sourceLanguage = body.sourceLanguage.trim();
+      if (participant.isHost && body.sourceLanguage !== undefined) session.sourceLanguage = participant.sourceLanguage;
+      const adminSession = adminSessions.get(session.id);
+      if (adminSession) {
+        adminSessions.set(session.id, adminSession);
+        recordSessionHistory(adminSession);
+      } else {
+        sessions.set(session.id, session);
+        recordSessionHistory(session);
+      }
+      return reply.send(session);
+    },
+  );
 }

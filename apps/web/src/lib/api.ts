@@ -1,4 +1,4 @@
-import type { CreateSessionRequest, Session } from '@voxora/contracts';
+import type { CreateSessionRequest, InputMode, Session } from '@voxora/contracts';
 import type { JoinResult } from '../types';
 
 export interface AuthSession { token: string; user: { role: 'admin' | 'user'; email: string; displayName: string; expiresAt: number }; }
@@ -73,13 +73,33 @@ export async function joinSession(input: CreateSessionRequest & { joinCode: stri
   // an unknown code must remain an error instead of opening a fake room.
   const session = await request<Session>(`/api/sessions/${encodeURIComponent(input.joinCode)}/join`, {
     method: 'POST',
-    body: JSON.stringify({ displayName: input.displayName, targetLanguage: input.targetLanguage }),
+    body: JSON.stringify({
+      displayName: input.displayName,
+      targetLanguage: input.targetLanguage,
+      ...(input.inputMode === undefined ? {} : { inputMode: input.inputMode }),
+      ...(input.sourceLanguage === undefined ? {} : { sourceLanguage: input.sourceLanguage }),
+    }),
   });
   return { session, isMock: false };
 }
 
 export async function leaveSession(sessionId: string, participantId: string): Promise<void> {
   await request<void>(`/api/sessions/${encodeURIComponent(sessionId)}/participants/${encodeURIComponent(participantId)}`, { method: 'DELETE' });
+}
+
+export async function getSession(sessionId: string): Promise<Session> {
+  return request<Session>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export async function updateParticipantPreferences(
+  sessionId: string,
+  participantId: string,
+  preferences: { targetLanguage?: string; inputMode?: InputMode; sourceLanguage?: string },
+): Promise<Session> {
+  return request<Session>(`/api/sessions/${encodeURIComponent(sessionId)}/participants/${encodeURIComponent(participantId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(preferences),
+  });
 }
 
 // Provisional until the backend exposes a participant-preference endpoint.

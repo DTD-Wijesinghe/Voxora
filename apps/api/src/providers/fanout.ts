@@ -1,4 +1,4 @@
-import type { LanguageCode, SessionMode, TranslationEvent, TranslationProvider } from '@voxora/contracts';
+import type { InputMode, LanguageCode, SessionMode, TranslationEvent, TranslationProvider } from '@voxora/contracts';
 
 type ProviderSession = Awaited<ReturnType<TranslationProvider['start']>>;
 
@@ -11,6 +11,7 @@ export interface FanoutListener {
 export interface LanguageFanoutOptions {
   sourceLanguage?: LanguageCode;
   sessionMode?: SessionMode;
+  inputMode?: InputMode;
   onSourceEvent?: (event: Extract<TranslationEvent, { type: 'input_transcript' }>) => void;
 }
 
@@ -94,6 +95,7 @@ export function createLanguageFanout(
         targetLanguage: listener.language,
         sourceLanguage: options.sourceLanguage,
         sessionMode: options.sessionMode,
+        inputMode: options.inputMode,
         onEvent: (event) => route(created, event),
       });
       entry = created;

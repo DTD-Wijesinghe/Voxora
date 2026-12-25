@@ -86,7 +86,7 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
   const maxBufferedChunks = options.maxBufferedChunks ?? 20;
 
   return {
-    async start({ targetLanguage, sourceLanguage, sessionMode, onEvent }) {
+    async start({ targetLanguage, sourceLanguage, sessionMode, inputMode, onEvent }) {
       if (!BCP47_PATTERN.test(targetLanguage)) {
         throw new TranslationProviderError(
           'UNSUPPORTED_LANGUAGE',
@@ -104,7 +104,9 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
       const pendingAudio: ArrayBuffer[] = [];
       const providerSessionMode = sessionMode === 'sinhala' ? 'sinhala' : 'mix';
       const inputLanguageCodes = sourceLanguage
-        ? providerSessionMode === 'sinhala'
+        ? inputMode === 'single'
+          ? [sourceLanguage]
+          : providerSessionMode === 'sinhala'
           ? ['si']
           : [...new Set([sourceLanguage, 'si', 'en', 'ta', 'es', 'fr', 'de', 'ja'])]
         : undefined;
@@ -150,7 +152,7 @@ export function createGeminiTranslationProvider(options: GeminiProviderOptions):
             config: {
               responseModalities: [Modality.AUDIO],
               systemInstruction: {
-                parts: [{ text: transcriptionInstruction(providerSessionMode, sourceLanguage) }],
+                parts: [{ text: transcriptionInstruction(providerSessionMode, sourceLanguage, inputMode) }],
               },
               inputAudioTranscription: inputLanguageCodes ? { languageCodes: inputLanguageCodes } : {},
               outputAudioTranscription: {},
@@ -357,7 +359,16 @@ function isFinal(text: string, finished: boolean | undefined): boolean {
   return finished ?? SENTENCE_END.test(text);
 }
 
-function transcriptionInstruction(sessionMode: 'sinhala' | 'mix' | undefined, sourceLanguage: string | undefined): string {
+function transcriptionInstruction(sessionMode: 'sinhala' | 'mix' | undefined, sourceLanguage: string | undefined, inputMode: 'mix' | 'single' | undefined): string {
+  if (inputMode === 'single' && sourceLanguage) {
+    return [
+      'This is a live voice translation session.',
+      `The speaker input language is ${sourceLanguage}.`,
+      `Recognize the spoken audio only as ${sourceLanguage} and keep the input transcription in its original script.`,
+      'Do not guess another language when the audio is unclear.',
+      'Keep the translation output in the requested target language.',
+    ].join(' ');
+  }
   if (sessionMode === 'sinhala' || sourceLanguage === 'si') {
     return [
       'This is a live voice translation session.',

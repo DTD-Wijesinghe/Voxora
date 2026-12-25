@@ -10,7 +10,7 @@ import {
 } from '../sessions/store.js';
 
 interface AudioPeer { socket: any; participantId: string; isHost: boolean; twoWay?: boolean; provider?: Awaited<ReturnType<ReturnType<typeof createTranslationProvider>['start']>>; largeAudienceListener?: boolean; }
-interface AudioHello { type: 'audio_session_hello'; protocol: 'voxora-audio-v1'; sessionId: string; participantId: string; targetLanguage: string; sourceLanguage?: string; sessionMode?: 'sinhala' | 'mix'; }
+interface AudioHello { type: 'audio_session_hello'; protocol: 'voxora-audio-v1'; sessionId: string; participantId: string; targetLanguage: string; sourceLanguage?: string; sessionMode?: 'sinhala' | 'mix'; inputMode?: 'mix' | 'single'; }
 
 interface AudioRoom { peers: Set<AudioPeer>; sourceCaptionPeerId?: string; fanout?: LanguageFanout; }
 
@@ -69,7 +69,8 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
            const participant = session.participants.find((candidate) => candidate.id === hello.participantId);
            if (!participant && !legacyAdminHost) throw new Error('Audio session participant is not authorized.');
           const participantIsHost = participant?.isHost ?? legacyAdminHost;
-          const sourceLanguage = session.mode === 'sinhala' ? 'si' : (hello.sourceLanguage ?? session.sourceLanguage ?? 'si');
+          const participantInputMode = participant?.inputMode ?? hello.inputMode ?? (session.mode === 'sinhala' ? 'single' : 'mix');
+          const sourceLanguage = participant?.sourceLanguage ?? hello.sourceLanguage ?? session.sourceLanguage ?? 'si';
           const largeAudience = session.sessionType === 'broadcast'
             || (session.sessionType === undefined && session.mode === 'large_audience');
           const twoWay = isTwoWaySession(session);
@@ -80,6 +81,7 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
               targetLanguage: hello.targetLanguage,
               sourceLanguage,
               sessionMode: languageMode,
+              inputMode: participantInputMode,
               onEvent: (event) => {
               if (event.type === 'audio') sendJson(socket, { type: 'audio', sequence: event.sequence, sampleRate: event.sampleRate, pcm16: toBase64(event.pcm16) });
               else if (event.type === 'input_transcript') {
@@ -117,6 +119,7 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
                room.fanout = createLanguageFanout(createTranslationProvider(), {
                  sourceLanguage,
                  sessionMode: languageMode,
+                 inputMode: participantInputMode,
                  onSourceEvent: (sourceEvent) => {
                    const caption = { type: 'transcript', direction: 'source' as const, text: sourceEvent.text, final: sourceEvent.final };
                    for (const attendee of room.peers) if (attendee.isHost) sendJson(attendee.socket, caption);

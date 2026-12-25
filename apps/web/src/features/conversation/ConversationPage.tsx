@@ -10,7 +10,7 @@ import { SessionEndedScreen } from '../../components/SessionEndedScreen';
 import { SessionStatus } from '../../components/SessionStatus';
 import { TranscriptDownloadButtons, type TranscriptDownloadOptions } from '../../components/TranscriptDownloadButtons';
 import { languageLabel } from '../../lib/languages';
-import { leaveSession, updateLanguage } from '../../lib/api';
+import { getSession, leaveSession, updateParticipantPreferences } from '../../lib/api';
 import { AudioSessionController, type AudioSessionDiagnostics, type AudioTurnEvent } from '../audio/audio-session-controller';
 import { createProposedAudioHandshake, encodeProposedInputAudio } from '../audio/audio-session-protocol-v1';
 import { applyTranscriptUpdate } from './caption-utils';
@@ -19,6 +19,7 @@ import type { Caption, UiSessionStatus } from '../../types';
 interface ConversationPageProps {
   session: Session;
   role?: 'organizer' | 'speaker' | 'attendee';
+  participantId?: string;
   onLeave: () => void;
   sessionTitle?: string;
   sessionEndedEvent?: SessionEndedEvent | null;
@@ -39,6 +40,7 @@ const INITIAL_DIAGNOSTICS: AudioSessionDiagnostics['playback'] = {
 export function ConversationPage({
   session,
   role = 'attendee',
+  participantId: participantIdProp,
   onLeave,
   sessionTitle,
   sessionEndedEvent,
@@ -58,25 +60,27 @@ export function ConversationPage({
     playback: INITIAL_DIAGNOSTICS,
     error: null,
   });
+  const [liveSession, setLiveSession] = useState(session);
   const hostParticipantId = `organizer-${session.id}`;
   const isHost = role === 'organizer';
   const isTwoWay = session.sessionType === 'two_way' || session.mode === 'personal_two_way';
   const canSpeak = isHost || role === 'speaker';
-  const currentParticipant = isHost
-    ? session.participants.find((participant) => participant.id === hostParticipantId)
-    : session.participants.at(-1);
-  const participantId = currentParticipant?.id ?? session.participants[0]?.id ?? session.id;
+  const currentParticipant = liveSession.participants.find((participant) => participant.id === (participantIdProp ?? (isHost ? hostParticipantId : '')))
+    ?? (isHost ? liveSession.participants.find((participant) => participant.id === hostParticipantId) : liveSession.participants.at(-1));
+  const participantId = participantIdProp ?? currentParticipant?.id ?? liveSession.participants[0]?.id ?? session.id;
   const organizerName = organizerDisplayName
-    ?? session.participants.find((participant) => participant.role === 'organizer')?.displayName
-    ?? session.participants.find((participant) => participant.isHost)?.displayName;
+    ?? liveSession.participants.find((participant) => participant.role === 'organizer')?.displayName
+    ?? liveSession.participants.find((participant) => participant.isHost)?.displayName;
   const [language, setLanguage] = useState(currentParticipant?.targetLanguage ?? 'en');
+  const [inputMode, setInputMode] = useState<'mix' | 'single'>(currentParticipant?.inputMode ?? (session.mode === 'sinhala' ? 'single' : 'mix'));
+  const [speakingLanguage, setSpeakingLanguage] = useState(currentParticipant?.sourceLanguage ?? session.sourceLanguage ?? 'en');
   const sessionMode = session.mode ?? 'mix';
   const audioSessionMode = sessionMode === 'sinhala' ? 'sinhala' : 'mix';
   const [captions, setCaptions] = useState<Caption[]>([]);
   const [error, setError] = useState('');
   const [activeTurnParticipantId, setActiveTurnParticipantId] = useState<string | null>(null);
   const [nextTurnParticipantId, setNextTurnParticipantId] = useState<string | null>(null);
-  const sessionEnded = session.status === 'ended'
+  const sessionEnded = liveSession.status === 'ended'
     || (sessionEndedEvent?.event === 'session.ended'
       && sessionEndedEvent.sessionId === session.id
       && sessionEndedEvent.payload.lifecycle === 'ended');
@@ -92,6 +96,17 @@ export function ConversationPage({
   const listeningLanguage = isHost && !isTwoWay ? (session.sourceLanguage ?? 'si') : language;
   const websocketUrl = import.meta.env.VITE_AUDIO_WS_URL
     ?? `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/audio`;
+
+  useEffect(() => {
+    setLiveSession(session);
+  }, [session]);
+
+  useEffect(() => {
+    const refresh = window.setInterval(() => {
+      void getSession(session.id).then(setLiveSession).catch(() => undefined);
+    }, 3000);
+    return () => window.clearInterval(refresh);
+  }, [session.id]);
 
   useEffect(() => {
     const handleTurnChange = (event: AudioTurnEvent) => {
@@ -120,7 +135,8 @@ export function ConversationPage({
         sessionId: session.id,
         participantId,
         targetLanguage: listeningLanguage,
-        sourceLanguage: session.sourceLanguage ?? 'si',
+        sourceLanguage: speakingLanguage,
+        inputMode,
         authentication: 'backend-required',
         sessionMode: audioSessionMode,
       }),
@@ -142,7 +158,7 @@ export function ConversationPage({
       nextController.stop();
       controller.current = null;
     };
-  }, [session.id, participantId, websocketUrl, listeningLanguage, audioSessionMode, isHost, isTwoWay, canSpeak, language]);
+  }, [session.id, participantId, websocketUrl, listeningLanguage, speakingLanguage, inputMode, audioSessionMode, isHost, isTwoWay, canSpeak, language]);
 
   async function handleMicrophone() {
     if (!canSpeak) return;
@@ -155,7 +171,7 @@ export function ConversationPage({
           return;
         }
         if (activeTurnParticipantId && activeTurnParticipantId !== participantId) {
-          setError(`Please wait. ${session.participants.find((participant) => participant.id === activeTurnParticipantId)?.displayName ?? 'Another participant'} is speaking.`);
+          setError(`Please wait. ${liveSession.participants.find((participant) => participant.id === activeTurnParticipantId)?.displayName ?? 'Another participant'} is speaking.`);
           return;
         }
         if (!controller.current?.sendControl({ type: 'speaker_turn_start' })) {
@@ -202,7 +218,17 @@ export function ConversationPage({
 
   async function handleLanguageChange(nextLanguage: string) {
     setLanguage(nextLanguage);
-    await updateLanguage(session.id, nextLanguage);
+    await updateParticipantPreferences(session.id, participantId, { targetLanguage: nextLanguage });
+  }
+
+  async function handleInputModeChange(nextMode: 'mix' | 'single') {
+    setInputMode(nextMode);
+    await updateParticipantPreferences(session.id, participantId, { inputMode: nextMode, sourceLanguage: speakingLanguage });
+  }
+
+  async function handleSpeakingLanguageChange(nextLanguage: string) {
+    setSpeakingLanguage(nextLanguage);
+    await updateParticipantPreferences(session.id, participantId, { sourceLanguage: nextLanguage });
   }
 
   async function handleLeave() {
@@ -219,7 +245,7 @@ export function ConversationPage({
   }
 
   const activeSpeakerName = activeTurnParticipantId
-    ? session.participants.find((participant) => participant.id === activeTurnParticipantId)?.displayName ?? 'Another participant'
+    ? liveSession.participants.find((participant) => participant.id === activeTurnParticipantId)?.displayName ?? 'Another participant'
     : null;
   const micLabel = isTwoWay
     ? diagnostics.state === 'CAPTURING' || diagnostics.state === 'MIC_MUTED'
@@ -317,7 +343,7 @@ export function ConversationPage({
             <span className="eyebrow">In this session</span>
             <h1>Conversation room</h1>
           </div>
-          <ParticipantList participants={session.participants} />
+          <ParticipantList participants={liveSession.participants} />
           {isHost && !isTwoWay ? (
             <>
               <OrganizerVideoPanel displayName={organizerName} source={organizerVideo} />
@@ -328,6 +354,17 @@ export function ConversationPage({
             </>
           ) : (
             <>
+              {isTwoWay && <div className="side-panel__section">
+                <div className="section-heading"><h2>Your speaking language</h2></div>
+                <label className="field"><span className="field__label">Speaking mode</span>
+                  <select className="field__control" value={inputMode} onChange={(event) => void handleInputModeChange(event.target.value as 'mix' | 'single')}>
+                    <option value="mix">Mix mode — automatic detection</option>
+                    <option value="single">Single language</option>
+                  </select>
+                </label>
+                <LanguageSelector value={speakingLanguage} onChange={(value) => void handleSpeakingLanguageChange(value)} label={inputMode === 'mix' ? 'Most-spoken language (optional hint)' : 'Speaking language'} />
+                {inputMode === 'mix' && <span className="field__help">Other languages remain accepted and are detected automatically.</span>}
+              </div>}
               <div className="side-panel__section">
                 <div className="section-heading"><h2>Your listening language</h2></div>
                 <LanguageSelector value={language} onChange={handleLanguageChange} />

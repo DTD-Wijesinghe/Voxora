@@ -25,6 +25,7 @@ function RoutedApp() {
   const [page, setPage] = useState<AppPage>(initialPage);
   const [session, setSession] = useState<Session | null>(null);
   const [conversationRole, setConversationRole] = useState<'organizer' | 'speaker' | 'attendee' | null>(null);
+  const [conversationParticipantId, setConversationParticipantId] = useState<string | null>(null);
   const [auth, setAuth] = useState<AuthSession | null>(null);
 
   function signOut() {
@@ -32,6 +33,7 @@ function RoutedApp() {
     setAuth(null);
     setSession(null);
     setConversationRole(null);
+    setConversationParticipantId(null);
     setPage('home');
   }
 
@@ -40,7 +42,7 @@ function RoutedApp() {
   }
 
   if (page === 'admin' && auth?.user.role === 'admin') {
-    return <AdminDashboard authToken={auth.token} onBack={() => setPage('home')} onLogout={signOut} onOpenSession={(adminSession) => { setSession(adminSession); setConversationRole('organizer'); setPage('conversation'); }} />;
+    return <AdminDashboard authToken={auth.token} onBack={() => setPage('home')} onLogout={signOut} onOpenSession={(adminSession) => { setSession(adminSession); setConversationRole('organizer'); setConversationParticipantId(`organizer-${adminSession.id}`); setPage('conversation'); }} />;
   }
 
   if (page === 'user' && auth?.user.role === 'user') {
@@ -48,11 +50,11 @@ function RoutedApp() {
   }
 
   if (page === 'join') {
-    return <JoinSessionPage prefillCode={initialCode} onBack={() => setPage('home')} onJoined={(nextSession) => { setSession(nextSession); setConversationRole(nextSession.participants.at(-1)?.role === 'speaker' ? 'speaker' : 'attendee'); setPage('conversation'); }} />;
+    return <JoinSessionPage prefillCode={initialCode} onBack={() => setPage('home')} onJoined={(nextSession, participantId) => { setSession(nextSession); setConversationRole(nextSession.participants.find((participant) => participant.id === participantId)?.role === 'speaker' ? 'speaker' : 'attendee'); setConversationParticipantId(participantId ?? null); setPage('conversation'); }} />;
   }
 
   if (page === 'conversation' && session) {
-    return <ConversationPage session={session} role={conversationRole ?? 'attendee'} onLeave={() => { const wasOrganizer = conversationRole === 'organizer'; setSession(null); setConversationRole(null); setPage(wasOrganizer ? 'admin' : 'home'); }} />;
+    return <ConversationPage session={session} role={conversationRole ?? 'attendee'} participantId={conversationParticipantId ?? undefined} onLeave={() => { const wasOrganizer = conversationRole === 'organizer'; setSession(null); setConversationRole(null); setConversationParticipantId(null); setPage(wasOrganizer ? 'admin' : 'home'); }} />;
   }
 
   return (

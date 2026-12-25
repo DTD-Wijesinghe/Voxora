@@ -17,6 +17,7 @@ export interface ProposedAudioHandshake {
   targetLanguage?: string;
   sourceLanguage?: string;
   sessionMode?: 'sinhala' | 'mix';
+  inputMode?: 'mix' | 'single';
 }
 
 export interface ProposedAudioHandshakeAck {

@@ -41,6 +41,7 @@ export type SessionStatus = 'connecting' | 'live' | 'reconnecting' | 'ended';
 export type SessionMode = 'personal_two_way' | 'large_audience' | 'sinhala' | 'mix';
 export type SessionType = 'broadcast' | 'two_way';
 export type ParticipantRole = 'organizer' | 'speaker' | 'attendee';
+export type InputMode = 'mix' | 'single';
 export type SessionLifecycle = 'created' | 'active' | 'ended';
 export const SESSION_LIFECYCLE_VALUES: readonly SessionLifecycle[] = ['created', 'active', 'ended'];
 
@@ -50,6 +51,8 @@ export interface Participant {
   targetLanguage: LanguageCode;
   isHost: boolean;
   role?: ParticipantRole;
+  inputMode?: InputMode;
+  sourceLanguage?: LanguageCode;
 }
 
 export interface Session {
@@ -75,6 +78,8 @@ export interface SessionHistoryEntry {
   status: SessionStatus;
   mode?: SessionMode;
   participantLimit?: number;
+  inputMode?: InputMode;
+  sourceLanguage?: LanguageCode;
   createdAt?: string;
   endedAt?: string;
   expiresAt: string;
@@ -86,6 +91,8 @@ export interface CreateSessionRequest {
   targetLanguage: LanguageCode;
   mode?: SessionMode;
   participantLimit?: number;
+  inputMode?: InputMode;
+  sourceLanguage?: LanguageCode;
 }
 
 export type VoxoraEventVersion = 1;
@@ -391,6 +398,7 @@ export interface TranslationProvider {
     targetLanguage: LanguageCode;
     sourceLanguage?: LanguageCode;
     sessionMode?: SessionMode;
+    inputMode?: InputMode;
     onEvent: (event: TranslationEvent) => void;
   }): Promise<{ sendAudio: (pcm16: ArrayBuffer) => Promise<void>; endAudioStream?: () => Promise<void>; close: () => Promise<void> }>;
 }

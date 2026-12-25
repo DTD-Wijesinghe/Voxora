@@ -1443,6 +1443,34 @@ describe('session lifecycle routes', () => {
     expect(startSpeakerTurn(session.id, current.participants[1]!.id)).toMatchObject({ ok: false, code: 'TURN_IN_PROGRESS' });
   });
 
+  it('persists live speaking/listening preferences and removes a leaver from the shared room', async () => {
+    const created = await createAdminSession({ title: 'Language preferences', participantLimit: 5, sessionType: 'two_way', communicatorLimit: 5, mode: 'mix' });
+    const session = created.json() as AdminSession;
+    const joined = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.joinCode}/join`,
+      payload: { displayName: 'Language Speaker', targetLanguage: 'en', inputMode: 'single', sourceLanguage: 'si' },
+    });
+    const joinedSession = joined.json() as AdminSession;
+    const participant = joinedSession.participants.find((candidate) => candidate.displayName === 'Language Speaker')!;
+
+    const updated = await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/${session.id}/participants/${participant.id}`,
+      payload: { targetLanguage: 'ta', inputMode: 'mix', sourceLanguage: 'en' },
+    });
+    expect(updated.statusCode).toBe(200);
+    expect((updated.json() as AdminSession).participants.find((candidate) => candidate.id === participant.id)).toMatchObject({
+      targetLanguage: 'ta',
+      inputMode: 'mix',
+      sourceLanguage: 'en',
+    });
+
+    const left = await app.inject({ method: 'DELETE', url: `/api/sessions/${session.id}/participants/${participant.id}` });
+    expect(left.statusCode).toBe(200);
+    expect(adminSessions.get(session.id)?.participants.some((candidate) => candidate.id === participant.id)).toBe(false);
+  });
+
   it('rejects invalid join-code formats and unknown codes', async () => {
     const invalidFormat = await join('short', 'Guest');
     expect(invalidFormat.statusCode).toBe(400);
