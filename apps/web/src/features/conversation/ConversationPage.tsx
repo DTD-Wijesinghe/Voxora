@@ -18,7 +18,7 @@ import type { Caption, UiSessionStatus } from '../../types';
 
 interface ConversationPageProps {
   session: Session;
-  role?: 'organizer' | 'attendee';
+  role?: 'organizer' | 'speaker' | 'attendee';
   onLeave: () => void;
   sessionTitle?: string;
   sessionEndedEvent?: SessionEndedEvent | null;
@@ -60,6 +60,8 @@ export function ConversationPage({
   });
   const hostParticipantId = `organizer-${session.id}`;
   const isHost = role === 'organizer';
+  const isTwoWay = session.sessionType === 'two_way' || session.mode === 'personal_two_way';
+  const canSpeak = isHost || role === 'speaker';
   const currentParticipant = isHost
     ? session.participants.find((participant) => participant.id === hostParticipantId)
     : session.participants.at(-1);
@@ -85,7 +87,7 @@ export function ConversationPage({
         : diagnostics.state === 'MIC_MUTED'
           ? 'muted'
           : 'live';
-  const listeningLanguage = isHost ? (session.sourceLanguage ?? 'si') : language;
+  const listeningLanguage = isHost && !isTwoWay ? (session.sourceLanguage ?? 'si') : language;
   const websocketUrl = import.meta.env.VITE_AUDIO_WS_URL
     ?? `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/audio`;
 
@@ -102,26 +104,26 @@ export function ConversationPage({
         sessionMode: audioSessionMode,
       }),
       playback: { sampleRate: 24_000, channelCount: 1, byteOrder: 'little-endian' },
-      playbackEnabled: !isHost,
-      captureEnabled: isHost,
+      playbackEnabled: !isHost || isTwoWay,
+      captureEnabled: canSpeak,
       onStateChange: setDiagnostics,
       onError: (audioError) => setError(audioError.message),
       onTranscript: (transcript) => setCaptions((current) => applyTranscriptUpdate(current, {
         ...transcript,
-        speakerName: transcript.direction === 'translated' ? 'Translated voice' : 'Organizer',
+        speakerName: transcript.direction === 'translated' ? 'Translated voice' : (currentParticipant?.displayName ?? 'Speaker'),
         language: transcript.direction === 'translated' ? languageLabel(language) : 'Original',
       })),
     });
     controller.current = nextController;
-    if (!isHost) void nextController.start().catch(() => undefined);
+    if (!canSpeak) void nextController.start().catch(() => undefined);
     return () => {
       nextController.stop();
       controller.current = null;
     };
-  }, [session.id, participantId, websocketUrl, listeningLanguage, audioSessionMode, isHost, language]);
+  }, [session.id, participantId, websocketUrl, listeningLanguage, audioSessionMode, isHost, isTwoWay, canSpeak, language]);
 
   async function handleMicrophone() {
-    if (!isHost) return;
+    if (!canSpeak) return;
     setError('');
     try {
       if (diagnostics.state === 'IDLE' || diagnostics.state === 'STOPPED' || diagnostics.state === 'ERROR') {
@@ -137,7 +139,7 @@ export function ConversationPage({
   }
 
   async function handleListening() {
-    if (isHost) return;
+    if (canSpeak) return;
     setError('');
     try {
       await controller.current?.start();
@@ -187,8 +189,8 @@ export function ConversationPage({
     ? 'Connecting to live translation...'
     : status === 'error'
       ? 'Voice connection needs attention'
-      : diagnostics.state === 'IDLE' || diagnostics.state === 'STOPPED'
-        ? (isHost ? 'Ready to speak' : 'Ready to listen')
+        : diagnostics.state === 'IDLE' || diagnostics.state === 'STOPPED'
+        ? (canSpeak ? 'Ready to speak' : 'Ready to listen')
         : 'You’re live';
   const attendeeAudioOn = diagnostics.state === 'LISTENING' && diagnostics.playback.state !== 'MUTED';
   const attendeeAudioLabel = attendeeAudioOn ? 'Audio ON' : 'Audio OFF';
@@ -249,7 +251,7 @@ export function ConversationPage({
           <button type="button" onClick={() => navigator.clipboard?.writeText(session.joinCode)} aria-label="Copy session code">▣</button>
         </div>
         <div className="conversation-topbar__actions">
-          <span className="mode-pill">{isHost ? 'Organizer · input only' : sessionMode === 'sinhala' ? 'සිංහල input' : 'Mix / auto-detect'}</span>
+          <span className="mode-pill">{isTwoWay ? (canSpeak ? 'Two-way · speaker' : 'Two-way · listener') : isHost ? 'Organizer · input only' : sessionMode === 'sinhala' ? 'සිංහල input' : 'Mix / auto-detect'}</span>
           <SessionStatus status={status} />
           <button className="button button--danger button--small" type="button" onClick={() => void handleLeave()}>Leave</button>
         </div>
@@ -261,7 +263,7 @@ export function ConversationPage({
             <h1>Conversation room</h1>
           </div>
           <ParticipantList participants={session.participants} />
-          {isHost ? (
+          {isHost && !isTwoWay ? (
             <>
               <OrganizerVideoPanel displayName={organizerName} source={organizerVideo} />
               <div className="side-panel__tip">
@@ -277,9 +279,11 @@ export function ConversationPage({
               </div>
               <div className="side-panel__tip">
                 <span>✦</span>
-                <p>{sessionMode === 'sinhala'
-                  ? 'Sinhala mode accepts Sinhala speech from the organizer. Your selected language controls the translated voice you hear.'
-                  : 'Mix mode automatically detects the organizer’s spoken language and translates it into your selected language.'}</p>
+                <p>{isTwoWay
+                  ? 'Two-way mode lets approved communicators speak in turn. Your selected language controls the translated voice you hear.'
+                  : sessionMode === 'sinhala'
+                    ? 'Sinhala mode accepts Sinhala speech from the organizer. Your selected language controls the translated voice you hear.'
+                    : 'Mix mode automatically detects the organizer’s spoken language and translates it into your selected language.'}</p>
               </div>
             </>
           )}
@@ -289,9 +293,9 @@ export function ConversationPage({
             <div>
               <span className="eyebrow">Live conversation</span>
               <h2>{statusHeading}</h2>
-              <p className="audio-session-detail">{diagnostics.sentChunks} sent · {isHost ? 'Organizer input only' : `${diagnostics.receivedChunks} translated audio chunks`}</p>
+              <p className="audio-session-detail">{diagnostics.sentChunks} sent · {canSpeak ? (isTwoWay ? 'Two-way voice enabled' : 'Organizer input only') : `${diagnostics.receivedChunks} translated audio chunks`}</p>
             </div>
-            {isHost ? (
+            {canSpeak ? (
               <div className="mic-control">
                 <button className={`mic-button ${diagnostics.state === 'MIC_MUTED' ? 'mic-button--muted' : ''}`} type="button" onClick={() => void handleMicrophone()} aria-label={micLabel}>
                   {diagnostics.state === 'MIC_MUTED' ? '◌' : '⌁'}
@@ -311,15 +315,15 @@ export function ConversationPage({
           {error && (
             <p className="form-error" role="alert">
               {error}
-              {!isHost && <button className="button button--ghost button--small" type="button" onClick={() => void handleAttendeeAudio()}>Retry live audio</button>}
+              {!canSpeak && <button className="button button--ghost button--small" type="button" onClick={() => void handleAttendeeAudio()}>Retry live audio</button>}
             </p>
           )}
           <CaptionsPanel captions={captions} />
           <TranscriptDownloadButtons downloads={effectiveTranscriptDownloads} />
           <QaFileUpload {...(effectiveQaUpload ?? { canUpload: false })} />
           <div className="conversation-main__footer">
-            {isHost
-              ? <span className="audio-hint"><span className="audio-hint__dot" /> Voice input only · attendees receive translations</span>
+            {canSpeak
+              ? <span className="audio-hint"><span className="audio-hint__dot" /> {isTwoWay ? 'Speak live · other participants receive your translation' : 'Voice input only · attendees receive translations'}</span>
               : <span className="audio-hint"><span className="audio-hint__dot" /> Listening in <strong>{languageLabel(language)}</strong></span>}
             <span className="privacy-note">Noise suppression and voice playback run in your browser. Audio is processed securely and not stored by default.</span>
           </div>

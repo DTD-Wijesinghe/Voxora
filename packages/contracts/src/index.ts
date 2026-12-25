@@ -12,6 +12,8 @@ export interface AdminSession {
   expiresAt: string;
   qrUrl: string;
   mode?: SessionMode;
+  sessionType?: SessionType;
+  communicatorLimit?: number;
   sourceLanguage?: LanguageCode;
 }
 
@@ -20,6 +22,8 @@ export interface CreateAdminSessionRequest {
   participantLimit: number;
   expiresInMinutes?: number;
   mode?: SessionMode;
+  sessionType?: SessionType;
+  communicatorLimit?: number;
   sourceLanguage?: LanguageCode;
 }
 
@@ -28,11 +32,14 @@ export interface UpdateAdminSessionRequest {
   participantLimit?: number;
   status?: SessionStatus;
   mode?: SessionMode;
+  sessionType?: SessionType;
+  communicatorLimit?: number;
   sourceLanguage?: LanguageCode;
 }
 
 export type SessionStatus = 'connecting' | 'live' | 'reconnecting' | 'ended';
 export type SessionMode = 'personal_two_way' | 'large_audience' | 'sinhala' | 'mix';
+export type SessionType = 'broadcast' | 'two_way';
 export type ParticipantRole = 'organizer' | 'speaker' | 'attendee';
 export type SessionLifecycle = 'created' | 'active' | 'ended';
 export const SESSION_LIFECYCLE_VALUES: readonly SessionLifecycle[] = ['created', 'active', 'ended'];
@@ -55,6 +62,8 @@ export interface Session {
   endedAt?: string;
   qrUrl?: string;
   mode?: SessionMode;
+  sessionType?: SessionType;
+  communicatorLimit?: number;
   sourceLanguage?: LanguageCode;
   participantLimit?: number;
 }

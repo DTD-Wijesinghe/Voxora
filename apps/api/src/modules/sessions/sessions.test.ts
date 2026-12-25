@@ -1410,6 +1410,27 @@ describe('session lifecycle routes', () => {
     expect(invalidLimit.json()).toMatchObject({ code: 'INVALID_PARTICIPANT_LIMIT' });
   });
 
+  it('creates a multi-speaker room and assigns only the configured communicator slots', async () => {
+    const created = await createAdminSession({
+      title: 'Interpreted town hall',
+      participantLimit: 8,
+      sessionType: 'two_way',
+      mode: 'mix',
+      communicatorLimit: 3,
+    });
+    expect(created.statusCode).toBe(201);
+    const session = created.json() as AdminSession;
+    expect(session).toMatchObject({ sessionType: 'two_way', mode: 'mix', communicatorLimit: 3 });
+
+    expect((await join(session.joinCode, 'Speaker One')).statusCode).toBe(200);
+    expect((await join(session.joinCode, 'Speaker Two')).statusCode).toBe(200);
+    const third = await join(session.joinCode, 'Listener Three');
+    expect(third.statusCode).toBe(200);
+    const participants = (third.json() as AdminSession).participants;
+    expect(participants.filter(participant => participant.role === 'organizer' || participant.role === 'speaker')).toHaveLength(3);
+    expect(participants.at(-1)).toMatchObject({ displayName: 'Listener Three', role: 'attendee' });
+  });
+
   it('rejects invalid join-code formats and unknown codes', async () => {
     const invalidFormat = await join('short', 'Guest');
     expect(invalidFormat.statusCode).toBe(400);

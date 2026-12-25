@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionMode } from '@voxora/contracts';
+import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionMode, SessionType } from '@voxora/contracts';
 import { BrandMark } from '../components/BrandMark';
 import { supportedLanguages } from '../lib/languages';
 
@@ -20,7 +20,7 @@ export function AdminDashboard({ onBack, authToken, onLogout, onOpenSession }: A
   const [sessions, setSessions] = useState<AdminSession[]>([]);
   const [creating, setCreating] = useState(false);
   const [editId, setEditId] = useState<string | null>(null);
-  const [form, setForm] = useState<CreateAdminSessionRequest>({ title: '', participantLimit: 10, expiresInMinutes: 60, mode: 'mix', sourceLanguage: 'si' });
+  const [form, setForm] = useState<CreateAdminSessionRequest>({ title: '', participantLimit: 10, expiresInMinutes: 60, mode: 'mix', sessionType: 'broadcast', sourceLanguage: 'si' });
   const [editForm, setEditForm] = useState<UpdateAdminSessionRequest>({});
   const [error, setError] = useState('');
 
@@ -43,7 +43,7 @@ export function AdminDashboard({ onBack, authToken, onLogout, onOpenSession }: A
     setError('');
     try {
       await apiFetch('/api/admin/sessions', { method: 'POST', headers: { Authorization: `Bearer ${authToken}` }, body: JSON.stringify({ ...form, sourceLanguage: form.mode === 'sinhala' ? 'si' : form.sourceLanguage }) });
-      setForm({ title: '', participantLimit: 10, expiresInMinutes: 60, mode: 'mix', sourceLanguage: 'si' });
+      setForm({ title: '', participantLimit: 10, expiresInMinutes: 60, mode: 'mix', sessionType: 'broadcast', sourceLanguage: 'si' });
       setCreating(false);
       load();
     } catch (err: any) { setError(err.message); }
@@ -97,9 +97,20 @@ export function AdminDashboard({ onBack, authToken, onLogout, onOpenSession }: A
             <label className="field"><span className="field__label">Title</span>
               <input className="field__control" value={form.title} onChange={e => setForm(f => ({ ...f, title: e.target.value }))} required placeholder="e.g. Team Meeting" />
             </label>
-            <label className="field"><span className="field__label">Participant Limit</span>
+            <label className="field"><span className="field__label">Session type</span>
+              <select className="field__control" value={form.sessionType} onChange={e => setForm(f => ({ ...f, sessionType: e.target.value as SessionType, communicatorLimit: e.target.value === 'two_way' ? Math.max(f.communicatorLimit ?? 2, 2) : undefined }))}>
+                <option value="broadcast">Broadcast meeting — organizer speaks, attendees listen</option>
+                <option value="two_way">Two-way live conversation — multiple speakers can talk</option>
+              </select>
+              <span className="field__help">Choose whether this room is a one-way translated broadcast or a live multi-speaker conversation.</span>
+            </label>
+            <label className="field"><span className="field__label">Maximum participants</span>
               <input className="field__control" type="number" min={1} max={500} value={form.participantLimit} onChange={e => setForm(f => ({ ...f, participantLimit: Number(e.target.value) }))} required />
             </label>
+            {form.sessionType === 'two_way' && <label className="field"><span className="field__label">Active communicators</span>
+              <input className="field__control" type="number" min={2} max={form.participantLimit} value={form.communicatorLimit ?? 2} onChange={e => setForm(f => ({ ...f, communicatorLimit: Number(e.target.value) }))} required />
+              <span className="field__help">Includes the organizer. Other joined participants remain listeners after this limit is reached.</span>
+            </label>}
             <label className="field"><span className="field__label">Expires In (minutes)</span>
               <input className="field__control" type="number" min={5} max={1440} value={form.expiresInMinutes} onChange={e => setForm(f => ({ ...f, expiresInMinutes: Number(e.target.value) }))} />
             </label>
@@ -139,9 +150,10 @@ export function AdminDashboard({ onBack, authToken, onLogout, onOpenSession }: A
                     <h3>{s.title}</h3>
                     <p className="admin-session-meta"><strong>Code:</strong> <code>{s.joinCode}</code></p>
                     <p className="admin-session-meta"><strong>Status:</strong> <span className={`status-badge status-badge--${s.status}`}>{s.status}</span></p>
-                    <p className="admin-session-meta"><strong>Mode:</strong> {s.mode === 'sinhala' ? 'Sinhala only' : 'Mix / auto-detect'}</p>
+                    <p className="admin-session-meta"><strong>Session type:</strong> {s.sessionType === 'two_way' || s.mode === 'personal_two_way' ? 'Two-way live conversation' : 'Broadcast meeting'}</p>
+                    <p className="admin-session-meta"><strong>Voice mode:</strong> {s.mode === 'sinhala' ? 'Sinhala only' : 'Mix / auto-detect'}</p>
                     <p className="admin-session-meta"><strong>Organizer input:</strong> {s.mode === 'mix' ? 'Automatically detected' : s.sourceLanguage === 'si' ? 'Sinhala' : 'English'}</p>
-                    <p className="admin-session-meta"><strong>Attendees:</strong> {s.participants.filter((participant) => !participant.isHost).length} / {s.participantLimit}</p>
+                    <p className="admin-session-meta"><strong>Participants:</strong> {s.participants.filter((participant) => !participant.isHost).length} / {s.participantLimit}{(s.sessionType === 'two_way' || s.mode === 'personal_two_way') && ` · ${s.communicatorLimit ?? 2} active communicators`}</p>
                     <div className="admin-participants" aria-label={`Participants in ${s.title}`}><strong>Joined now</strong>{s.participants.map((participant) => <span key={participant.id} className="admin-participant">{participant.displayName}{participant.isHost ? ' · organizer' : ` · ${participant.targetLanguage}`}</span>)}</div>
                     <p className="admin-session-meta"><strong>Expires:</strong> {new Date(s.expiresAt).toLocaleString()}</p>
                     <p className="admin-session-meta admin-session-url"><strong>Join URL:</strong> <a href={s.qrUrl} target="_blank" rel="noreferrer">{s.qrUrl}</a></p>

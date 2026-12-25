@@ -12,6 +12,10 @@ import {
 export type { AdminSession };
 export type { CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionStatus, SessionMode } from '@voxora/contracts';
 
+export function isTwoWaySession(session: Pick<Session | AdminSession, 'sessionType' | 'mode'>): boolean {
+  return session.sessionType === 'two_way' || session.mode === 'personal_two_way';
+}
+
 export const sessions = new Map<string, Session>();
 export const adminSessions = new Map<string, AdminSession>();
 
@@ -190,7 +194,7 @@ export function findSessionById(sessionId: string): Session | AdminSession | und
 function roleForParticipant(participant: Participant, session: Session | AdminSession): ParticipantRole {
   if (participant.role) return participant.role;
   if (participant.isHost) return 'organizer';
-  return session.mode === 'personal_two_way' ? 'speaker' : 'attendee';
+  return isTwoWaySession(session) ? 'speaker' : 'attendee';
 }
 
 export interface SessionParticipantContext {

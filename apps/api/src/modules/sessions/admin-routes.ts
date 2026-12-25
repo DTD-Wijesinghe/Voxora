@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { isSessionMode, type Participant } from '@voxora/contracts';
+import { isSessionMode, type Participant, type SessionType } from '@voxora/contracts';
 import {
   adminSessions,
   clearSessionTurnState,
@@ -18,6 +18,7 @@ import {
 import { requireAdmin } from '../auth/routes.js';
 import { getSessionWebOrigin } from './routes.js';
 import type { AdminSession, CreateAdminSessionRequest, UpdateAdminSessionRequest, SessionMode, SessionStatus } from './store.js';
+import { isTwoWaySession } from './store.js';
 
 const SESSION_STATUSES = new Set<string>(['connecting', 'live', 'reconnecting', 'ended']);
 
@@ -27,6 +28,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isSessionStatus(value: unknown): value is SessionStatus {
   return typeof value === 'string' && SESSION_STATUSES.has(value);
+}
+
+function isSessionType(value: unknown): value is SessionType {
+  return value === 'broadcast' || value === 'two_way';
+}
+
+function normalizedSessionType(body: Record<string, unknown>): SessionType {
+  if (isSessionType(body.sessionType)) return body.sessionType;
+  return body.mode === 'personal_two_way' ? 'two_way' : 'broadcast';
+}
+
+function normalizedLanguageMode(body: Record<string, unknown>): SessionMode {
+  if (body.mode === 'sinhala' || body.mode === 'mix') return body.mode;
+  return 'mix';
 }
 
 export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
@@ -59,18 +74,31 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     const title = typeof body.title === 'string' ? body.title.trim() : '';
     const participantLimit = body.participantLimit;
     const expiresInMinutes = body.expiresInMinutes === undefined ? 60 : body.expiresInMinutes;
-    const mode = body.mode === undefined ? 'large_audience' : body.mode;
+    const sessionType = normalizedSessionType(body);
+    const legacyMode = body.sessionType === undefined && (body.mode === 'personal_two_way' || body.mode === 'large_audience');
+    const mode = legacyMode ? body.mode : body.sessionType === undefined && body.mode === undefined ? 'large_audience' : normalizedLanguageMode(body);
     if (!title) {
       return reply.code(400).send({ code: 'INVALID_SESSION_REQUEST', message: 'Session title is required' });
     }
     if (typeof participantLimit !== 'number' || !Number.isInteger(participantLimit) || participantLimit < 1) {
       return reply.code(400).send({ code: 'INVALID_PARTICIPANT_LIMIT', message: 'Participant limit must be a positive integer' });
     }
+    if (body.mode !== undefined && !isSessionMode(body.mode)) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_MODE', message: 'Session mode is not supported' });
+    }
     if (!isSessionMode(mode)) {
       return reply.code(400).send({ code: 'INVALID_SESSION_MODE', message: 'Session mode is not supported' });
     }
+    if (body.sessionType !== undefined && !isSessionType(body.sessionType)) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_TYPE', message: 'Session type is not supported' });
+    }
     if (mode === 'personal_two_way' && participantLimit > 2) {
-      return reply.code(400).send({ code: 'INVALID_PARTICIPANT_LIMIT', message: 'Two-person sessions cannot exceed two participants' });
+      return reply.code(400).send({ code: 'INVALID_PARTICIPANT_LIMIT', message: 'Legacy two-person sessions cannot exceed two participants' });
+    }
+    const communicatorLimit = body.communicatorLimit === undefined ? (sessionType === 'two_way' ? 2 : undefined) : body.communicatorLimit;
+    if (communicatorLimit !== undefined
+      && (typeof communicatorLimit !== 'number' || !Number.isInteger(communicatorLimit) || communicatorLimit < 2 || communicatorLimit > participantLimit)) {
+      return reply.code(400).send({ code: 'INVALID_COMMUNICATOR_LIMIT', message: 'Active communicator limit must be between 2 and the participant limit' });
     }
     if (typeof expiresInMinutes !== 'number' || !Number.isFinite(expiresInMinutes) || expiresInMinutes <= 0) {
       return reply.code(400).send({ code: 'INVALID_EXPIRY', message: 'Session expiry must be a positive number of minutes' });
@@ -100,6 +128,8 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       expiresAt: new Date(now.getTime() + expiresInMinutes * 60 * 1000).toISOString(),
       qrUrl,
       mode,
+      sessionType,
+      ...(communicatorLimit === undefined ? {} : { communicatorLimit }),
       sourceLanguage,
     };
     adminSessions.set(id, session);
@@ -122,6 +152,8 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     const participantLimit = body.participantLimit;
     const status = body.status;
     const mode = body.mode;
+    const sessionType = body.sessionType;
+    const communicatorLimit = body.communicatorLimit;
     if (title !== undefined && (typeof title !== 'string' || !title.trim())) {
       return reply.code(400).send({ code: 'INVALID_SESSION_REQUEST', message: 'Session title must not be empty' });
     }
@@ -135,11 +167,22 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     if (mode !== undefined && !isSessionMode(mode)) {
       return reply.code(400).send({ code: 'INVALID_SESSION_MODE', message: 'Session mode is not supported' });
     }
+    if (sessionType !== undefined && !isSessionType(sessionType)) {
+      return reply.code(400).send({ code: 'INVALID_SESSION_TYPE', message: 'Session type is not supported' });
+    }
+    if (communicatorLimit !== undefined
+      && (typeof communicatorLimit !== 'number' || !Number.isInteger(communicatorLimit) || communicatorLimit < 2 || communicatorLimit > session.participantLimit)) {
+      return reply.code(400).send({ code: 'INVALID_COMMUNICATOR_LIMIT', message: 'Active communicator limit must be between 2 and the participant limit' });
+    }
 
+    const nextSessionType = sessionType === undefined
+      ? (session.sessionType ?? (session.mode === 'personal_two_way' ? 'two_way' : 'broadcast'))
+      : sessionType;
     const nextMode = mode === undefined ? (session.mode ?? 'large_audience') : mode;
     const nextLimit = participantLimit === undefined ? session.participantLimit : participantLimit;
-    if (nextMode === 'personal_two_way' && nextLimit > 2) {
-      return reply.code(400).send({ code: 'INVALID_PARTICIPANT_LIMIT', message: 'Two-person sessions cannot exceed two participants' });
+    const nextCommunicatorLimit = communicatorLimit === undefined ? session.communicatorLimit : communicatorLimit;
+    if (nextCommunicatorLimit !== undefined && nextCommunicatorLimit > nextLimit) {
+      return reply.code(400).send({ code: 'INVALID_COMMUNICATOR_LIMIT', message: 'Active communicator limit cannot exceed the participant limit' });
     }
     if (session.participants.length > nextLimit) {
       return reply.code(409).send({ code: 'SESSION_CAPACITY_BELOW_CURRENT', message: 'Participant limit cannot be lower than the current participant count' });
@@ -160,14 +203,21 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     if (title !== undefined) session.title = title;
     if (participantLimit !== undefined) session.participantLimit = participantLimit;
     const modeChanged = mode !== undefined && mode !== (session.mode ?? 'large_audience');
+    const typeChanged = sessionType !== undefined && sessionType !== (session.sessionType ?? (session.mode === 'personal_two_way' ? 'two_way' : 'broadcast'));
     if (mode !== undefined) {
       session.mode = mode;
-      if (modeChanged) {
-        for (const participant of session.participants) {
-          participant.role = participant.isHost
-            ? 'organizer'
-            : mode === 'personal_two_way' ? 'speaker' : 'attendee';
-        }
+    }
+    if (sessionType !== undefined) session.sessionType = sessionType;
+    if (communicatorLimit !== undefined) session.communicatorLimit = communicatorLimit;
+    if (modeChanged || typeChanged) {
+      let speakers = 0;
+      const maxSpeakers = session.communicatorLimit ?? 2;
+      for (const participant of session.participants) {
+        participant.role = participant.isHost
+          ? 'organizer'
+          : isTwoWaySession({ sessionType: nextSessionType, mode: nextMode }) && speakers < maxSpeakers - 1
+            ? (speakers++, 'speaker')
+            : 'attendee';
       }
     }
     if (status !== undefined) {
@@ -182,7 +232,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
         session.status = status;
       }
     }
-    if (modeChanged) {
+    if (modeChanged || typeChanged) {
       if (session.status === 'live') resetSessionTurnState(session);
       else clearSessionTurnState(session.id);
     }
@@ -286,7 +336,7 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
         ?? (session.mode === 'large_audience' ? 500 : 2);
       const isAdminSession = 'title' in session;
       const audienceCount = session.participants.filter((participant) => !participant.isHost).length;
-      const occupiedCapacity = !isAdminSession || session.mode === 'personal_two_way'
+      const occupiedCapacity = !isAdminSession || isTwoWaySession(session)
         ? session.participants.length
         : audienceCount;
       if (occupiedCapacity >= participantLimit) {
@@ -294,12 +344,15 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const isHost = !('title' in session) && session.participants.length === 0;
+      const isTwoWay = isTwoWaySession(session);
+      const currentSpeakers = session.participants.filter((candidate) => candidate.role === 'speaker').length;
+      const maxSpeakers = session.communicatorLimit ?? 2;
       const participant: Participant = {
         id: crypto.randomUUID(),
         displayName,
         targetLanguage,
         isHost,
-        role: isHost ? 'organizer' : session.mode === 'personal_two_way' ? 'speaker' : 'attendee',
+        role: isHost ? 'organizer' : isTwoWay && currentSpeakers < maxSpeakers - 1 ? 'speaker' : 'attendee',
       };
       session.participants.push(participant);
       if (session.status === 'connecting') session.status = 'live';

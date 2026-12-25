@@ -24,7 +24,7 @@ const initialPage: AppPage = window.location.pathname === '/admin'
 function RoutedApp() {
   const [page, setPage] = useState<AppPage>(initialPage);
   const [session, setSession] = useState<Session | null>(null);
-  const [conversationRole, setConversationRole] = useState<'organizer' | 'attendee' | null>(null);
+  const [conversationRole, setConversationRole] = useState<'organizer' | 'speaker' | 'attendee' | null>(null);
   const [auth, setAuth] = useState<AuthSession | null>(null);
 
   function signOut() {
@@ -48,7 +48,7 @@ function RoutedApp() {
   }
 
   if (page === 'join') {
-    return <JoinSessionPage prefillCode={initialCode} onBack={() => setPage('home')} onJoined={(nextSession) => { setSession(nextSession); setConversationRole('attendee'); setPage('conversation'); }} />;
+    return <JoinSessionPage prefillCode={initialCode} onBack={() => setPage('home')} onJoined={(nextSession) => { setSession(nextSession); setConversationRole(nextSession.participants.at(-1)?.role === 'speaker' ? 'speaker' : 'attendee'); setPage('conversation'); }} />;
   }
 
   if (page === 'conversation' && session) {
