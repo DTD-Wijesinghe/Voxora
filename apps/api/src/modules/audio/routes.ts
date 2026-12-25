@@ -1,9 +1,15 @@
 import type { FastifyInstance } from 'fastify';
 import { createTranslationProvider } from '../../providers/index.js';
 import { createLanguageFanout, type LanguageFanout } from '../../providers/fanout.js';
-import { findSessionById, isTwoWaySession } from '../sessions/store.js';
+import {
+  endSpeakerTurn,
+  findSessionById,
+  getSessionTurnState,
+  isTwoWaySession,
+  startSpeakerTurn,
+} from '../sessions/store.js';
 
-interface AudioPeer { socket: any; participantId: string; isHost: boolean; provider?: Awaited<ReturnType<ReturnType<typeof createTranslationProvider>['start']>>; largeAudienceListener?: boolean; }
+interface AudioPeer { socket: any; participantId: string; isHost: boolean; twoWay?: boolean; provider?: Awaited<ReturnType<ReturnType<typeof createTranslationProvider>['start']>>; largeAudienceListener?: boolean; }
 interface AudioHello { type: 'audio_session_hello'; protocol: 'voxora-audio-v1'; sessionId: string; participantId: string; targetLanguage: string; sourceLanguage?: string; sessionMode?: 'sinhala' | 'mix'; }
 
 interface AudioRoom { peers: Set<AudioPeer>; sourceCaptionPeerId?: string; fanout?: LanguageFanout; }
@@ -132,16 +138,49 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
              socket,
              participantId: hello.participantId,
              isHost,
+             twoWay,
              provider: largeAudience && !isHost ? undefined : provider,
              largeAudienceListener: largeAudience && !isHost,
            };
            room.peers.add(peer);
            rooms.set(currentRoomId, room);
           sendJson(socket, { type: 'audio_session_ready', protocol: 'voxora-audio-v1' });
+          if (twoWay) {
+            const turnState = getSessionTurnState(currentRoomId);
+            sendJson(socket, {
+              type: 'speaker_turn_state',
+              activeParticipantId: turnState?.activeTurn?.participantId ?? null,
+              nextParticipantId: turnState?.nextParticipantId ?? null,
+            });
+          }
           return;
         }
 
         const room = roomId ? rooms.get(roomId) : undefined;
+        if (room && peer && raw[0] === 0x7b) {
+          const control = JSON.parse(raw.toString()) as { type?: string };
+          if (control.type === 'speaker_turn_start' || control.type === 'speaker_turn_end') {
+            if (!peer.twoWay || !roomId) {
+              sendJson(socket, { type: 'speaker_turn_denied', code: 'TURN_NOT_AVAILABLE', message: 'Speaking turns are available only in two-way sessions.' });
+              return;
+            }
+            const result = control.type === 'speaker_turn_start'
+              ? startSpeakerTurn(roomId, peer.participantId)
+              : endSpeakerTurn(roomId, peer.participantId);
+            if (!result.ok) {
+              sendJson(socket, { type: 'speaker_turn_denied', code: result.code, message: result.message });
+              return;
+            }
+            for (const recipient of room.peers) {
+              sendJson(recipient.socket, {
+                type: control.type === 'speaker_turn_start' ? 'speaker_turn_started' : 'speaker_turn_ended',
+                participantId: peer.participantId,
+                nextParticipantId: result.state.nextParticipantId,
+              });
+            }
+            return;
+          }
+        }
         if (room?.fanout && peer.isHost) {
           if (raw[0] === 0x7b) {
             const control = JSON.parse(raw.toString()) as { type?: string };
@@ -153,6 +192,10 @@ export async function registerAudioRoutes(app: FastifyInstance): Promise<void> {
           return;
         }
         const recipients = room ? Array.from(room.peers).filter((candidate) => candidate !== peer && candidate.provider) : [];
+        if (peer?.twoWay) {
+          const turnState = roomId ? getSessionTurnState(roomId) : undefined;
+          if (turnState?.activeTurn?.participantId !== peer.participantId) return;
+        }
         // In a one-person local test, loop the audio back so the complete path can be verified.
         const targets = recipients.length > 0 ? recipients : [peer];
         if (raw[0] === 0x7b) {

@@ -1431,6 +1431,18 @@ describe('session lifecycle routes', () => {
     expect(participants.at(-1)).toMatchObject({ displayName: 'Listener Three', role: 'attendee' });
   });
 
+  it('allows any configured two-way communicator to request the free microphone', async () => {
+    const created = await createAdminSession({ title: 'Open-floor meeting', participantLimit: 5, sessionType: 'two_way', communicatorLimit: 5, mode: 'mix' });
+    const session = created.json() as AdminSession;
+    await join(session.joinCode, 'Speaker One');
+    const joined = await join(session.joinCode, 'Speaker Two');
+    const current = joined.json() as AdminSession;
+    const secondSpeaker = current.participants.find((participant) => participant.displayName === 'Speaker Two')!;
+
+    expect(startSpeakerTurn(session.id, secondSpeaker.id).ok).toBe(true);
+    expect(startSpeakerTurn(session.id, current.participants[1]!.id)).toMatchObject({ ok: false, code: 'TURN_IN_PROGRESS' });
+  });
+
   it('rejects invalid join-code formats and unknown codes', async () => {
     const invalidFormat = await join('short', 'Guest');
     expect(invalidFormat.statusCode).toBe(400);

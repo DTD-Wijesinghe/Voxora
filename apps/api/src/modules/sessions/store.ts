@@ -407,7 +407,10 @@ export function startSpeakerTurn(
     };
   }
 
-  if (state.nextParticipantId !== participantId) {
+  // New two-way rooms use a request-to-speak model: any configured
+  // communicator may take the next free turn. Legacy sessions retain their
+  // deterministic round-robin behavior for compatibility.
+  if (session.sessionType !== 'two_way' && state.nextParticipantId !== participantId) {
     return { ok: false, code: 'TURN_OUT_OF_ORDER', message: 'Participant is not next in the speaking order' };
   }
 

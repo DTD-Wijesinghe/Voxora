@@ -11,7 +11,7 @@ import { SessionStatus } from '../../components/SessionStatus';
 import { TranscriptDownloadButtons, type TranscriptDownloadOptions } from '../../components/TranscriptDownloadButtons';
 import { languageLabel } from '../../lib/languages';
 import { leaveSession, updateLanguage } from '../../lib/api';
-import { AudioSessionController, type AudioSessionDiagnostics } from '../audio/audio-session-controller';
+import { AudioSessionController, type AudioSessionDiagnostics, type AudioTurnEvent } from '../audio/audio-session-controller';
 import { createProposedAudioHandshake, encodeProposedInputAudio } from '../audio/audio-session-protocol-v1';
 import { applyTranscriptUpdate } from './caption-utils';
 import type { Caption, UiSessionStatus } from '../../types';
@@ -74,6 +74,8 @@ export function ConversationPage({
   const audioSessionMode = sessionMode === 'sinhala' ? 'sinhala' : 'mix';
   const [captions, setCaptions] = useState<Caption[]>([]);
   const [error, setError] = useState('');
+  const [activeTurnParticipantId, setActiveTurnParticipantId] = useState<string | null>(null);
+  const [nextTurnParticipantId, setNextTurnParticipantId] = useState<string | null>(null);
   const sessionEnded = session.status === 'ended'
     || (sessionEndedEvent?.event === 'session.ended'
       && sessionEndedEvent.sessionId === session.id
@@ -92,6 +94,25 @@ export function ConversationPage({
     ?? `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/audio`;
 
   useEffect(() => {
+    const handleTurnChange = (event: AudioTurnEvent) => {
+      if (event.type === 'speaker_turn_denied') {
+        setError(event.message);
+        return;
+      }
+      if (event.type === 'speaker_turn_state') {
+        setActiveTurnParticipantId(event.activeParticipantId);
+        setNextTurnParticipantId(event.nextParticipantId);
+        if (event.activeParticipantId === participantId) void controller.current?.enableMicrophone().catch((audioError) => setError(audioError instanceof Error ? audioError.message : 'Unable to start your speaking turn.'));
+        return;
+      }
+      setNextTurnParticipantId(event.nextParticipantId);
+      setActiveTurnParticipantId(event.type === 'speaker_turn_started' ? event.participantId : null);
+      if (event.type === 'speaker_turn_started' && event.participantId === participantId) {
+        void controller.current?.enableMicrophone().catch((audioError) => setError(audioError instanceof Error ? audioError.message : 'Unable to start your speaking turn.'));
+      } else if (event.type === 'speaker_turn_started' || event.participantId === participantId) {
+        controller.current?.disableMicrophone();
+      }
+    };
     const nextController = new AudioSessionController({
       url: websocketUrl,
       encodeChunk: encodeProposedInputAudio,
@@ -105,7 +126,7 @@ export function ConversationPage({
       }),
       playback: { sampleRate: 24_000, channelCount: 1, byteOrder: 'little-endian' },
       playbackEnabled: !isHost || isTwoWay,
-      captureEnabled: canSpeak,
+      captureEnabled: canSpeak && !isTwoWay,
       onStateChange: setDiagnostics,
       onError: (audioError) => setError(audioError.message),
       onTranscript: (transcript) => setCaptions((current) => applyTranscriptUpdate(current, {
@@ -113,9 +134,10 @@ export function ConversationPage({
         speakerName: transcript.direction === 'translated' ? 'Translated voice' : (currentParticipant?.displayName ?? 'Speaker'),
         language: transcript.direction === 'translated' ? languageLabel(language) : 'Original',
       })),
+      onTurnChange: handleTurnChange,
     });
     controller.current = nextController;
-    if (!canSpeak) void nextController.start().catch(() => undefined);
+    if (!isHost || isTwoWay) void nextController.start().catch(() => undefined);
     return () => {
       nextController.stop();
       controller.current = null;
@@ -126,6 +148,21 @@ export function ConversationPage({
     if (!canSpeak) return;
     setError('');
     try {
+      if (isTwoWay) {
+        if (diagnostics.state === 'CAPTURING' || diagnostics.state === 'MIC_MUTED') {
+          controller.current?.sendControl({ type: 'speaker_turn_end' });
+          controller.current?.disableMicrophone();
+          return;
+        }
+        if (activeTurnParticipantId && activeTurnParticipantId !== participantId) {
+          setError(`Please wait. ${session.participants.find((participant) => participant.id === activeTurnParticipantId)?.displayName ?? 'Another participant'} is speaking.`);
+          return;
+        }
+        if (!controller.current?.sendControl({ type: 'speaker_turn_start' })) {
+          setError('The live audio connection is not ready.');
+        }
+        return;
+      }
       if (diagnostics.state === 'IDLE' || diagnostics.state === 'STOPPED' || diagnostics.state === 'ERROR') {
         await controller.current?.start();
       } else if (diagnostics.state === 'CAPTURING') {
@@ -169,6 +206,7 @@ export function ConversationPage({
   }
 
   async function handleLeave() {
+    if (isTwoWay && activeTurnParticipantId === participantId) controller.current?.sendControl({ type: 'speaker_turn_end' });
     controller.current?.stop();
     if (!isHost) {
       try {
@@ -180,7 +218,16 @@ export function ConversationPage({
     onLeave();
   }
 
-  const micLabel = diagnostics.state === 'CAPTURING'
+  const activeSpeakerName = activeTurnParticipantId
+    ? session.participants.find((participant) => participant.id === activeTurnParticipantId)?.displayName ?? 'Another participant'
+    : null;
+  const micLabel = isTwoWay
+    ? diagnostics.state === 'CAPTURING' || diagnostics.state === 'MIC_MUTED'
+      ? 'End speaking turn'
+      : activeTurnParticipantId
+        ? `Waiting for ${activeSpeakerName} to finish`
+        : 'Start speaking turn'
+    : diagnostics.state === 'CAPTURING'
     ? 'Mute microphone'
     : diagnostics.state === 'MIC_MUTED'
       ? 'Unmute microphone'
@@ -189,7 +236,15 @@ export function ConversationPage({
     ? 'Connecting to live translation...'
     : status === 'error'
       ? 'Voice connection needs attention'
-        : diagnostics.state === 'IDLE' || diagnostics.state === 'STOPPED'
+      : isTwoWay
+        ? activeTurnParticipantId === participantId
+          ? 'Your turn to speak'
+          : activeSpeakerName
+            ? `${activeSpeakerName} is speaking`
+            : nextTurnParticipantId === participantId
+              ? 'Your turn is ready'
+              : 'Waiting for the next speaker'
+      : diagnostics.state === 'IDLE' || diagnostics.state === 'STOPPED'
         ? (canSpeak ? 'Ready to speak' : 'Ready to listen')
         : 'You’re live';
   const attendeeAudioOn = diagnostics.state === 'LISTENING' && diagnostics.playback.state !== 'MUTED';
@@ -293,14 +348,16 @@ export function ConversationPage({
             <div>
               <span className="eyebrow">Live conversation</span>
               <h2>{statusHeading}</h2>
-              <p className="audio-session-detail">{diagnostics.sentChunks} sent · {canSpeak ? (isTwoWay ? 'Two-way voice enabled' : 'Organizer input only') : `${diagnostics.receivedChunks} translated audio chunks`}</p>
+              <p className="audio-session-detail">{diagnostics.sentChunks} sent · {canSpeak ? (isTwoWay ? 'One microphone at a time' : 'Organizer input only') : `${diagnostics.receivedChunks} translated audio chunks`}</p>
             </div>
             {canSpeak ? (
               <div className="mic-control">
                 <button className={`mic-button ${diagnostics.state === 'MIC_MUTED' ? 'mic-button--muted' : ''}`} type="button" onClick={() => void handleMicrophone()} aria-label={micLabel}>
                   {diagnostics.state === 'MIC_MUTED' ? '◌' : '⌁'}
                 </button>
-                <span>{diagnostics.state === 'CAPTURING' ? 'Microphone on' : diagnostics.state === 'MIC_MUTED' ? 'Microphone muted' : 'Start microphone'}</span>
+                <span>{isTwoWay
+                  ? diagnostics.state === 'CAPTURING' ? 'Microphone on · your turn' : activeSpeakerName ? `${activeSpeakerName} speaking` : 'Microphone off · request turn'
+                  : diagnostics.state === 'CAPTURING' ? 'Microphone on' : diagnostics.state === 'MIC_MUTED' ? 'Microphone muted' : 'Start microphone'}</span>
               </div>
             ) : (
               <div className="mic-control audio-output-control">

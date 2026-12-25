@@ -57,7 +57,14 @@ export interface AudioSessionControllerOptions {
   onStateChange?: (diagnostics: AudioSessionDiagnostics) => void;
   onError?: (error: Error) => void;
   onTranscript?: (transcript: { direction: 'source' | 'translated'; text: string; final: boolean }) => void;
+  onTurnChange?: (event: AudioTurnEvent) => void;
 }
+
+export type AudioTurnEvent =
+  | { type: 'speaker_turn_state'; activeParticipantId: string | null; nextParticipantId: string | null }
+  | { type: 'speaker_turn_started'; participantId: string; nextParticipantId: string | null }
+  | { type: 'speaker_turn_ended'; participantId: string; nextParticipantId: string | null }
+  | { type: 'speaker_turn_denied'; code: string; message: string };
 
 export class AudioSessionController {
   private readonly transport: WebSocketAudioTransport;
@@ -69,6 +76,7 @@ export class AudioSessionController {
   private readonly onStateChange?: (diagnostics: AudioSessionDiagnostics) => void;
   private readonly onError?: (error: Error) => void;
   private readonly onTranscript?: AudioSessionControllerOptions['onTranscript'];
+  private readonly onTurnChange?: AudioSessionControllerOptions['onTurnChange'];
   private readonly playbackEnabled: boolean;
   private readonly captureEnabled: boolean;
   private state: AudioSessionState = 'IDLE';
@@ -96,6 +104,7 @@ export class AudioSessionController {
     this.onStateChange = options.onStateChange;
     this.onError = options.onError;
     this.onTranscript = options.onTranscript;
+    this.onTurnChange = options.onTurnChange;
     this.playbackEnabled = options.playbackEnabled ?? true;
     this.captureEnabled = options.captureEnabled ?? true;
     this.playback = new TranslatedAudioPlayback({
@@ -186,6 +195,33 @@ export class AudioSessionController {
     this.capture.unmute();
     this.microphoneMuted = false;
     this.setState('CAPTURING');
+  }
+
+  /** Starts microphone capture on an already-connected listening session. */
+  public async enableMicrophone(): Promise<void> {
+    if (!this.handshakeComplete || this.connectionState !== 'OPEN') {
+      throw new Error('The live audio connection is not ready.');
+    }
+    if (this.state === 'CAPTURING' || this.state === 'MIC_MUTED') return;
+    await this.capture.start();
+    this.microphoneMuted = false;
+    this.setState('CAPTURING');
+  }
+
+  /** Stops local microphone capture but keeps the translated audio connection open. */
+  public disableMicrophone(): void {
+    if (this.state !== 'CAPTURING' && this.state !== 'MIC_MUTED') return;
+    this.endAudioStream();
+    this.capture.stop();
+    this.microphoneMuted = false;
+    this.silenceTailChunks = 0;
+    this.speechStreamActive = false;
+    this.setState('LISTENING');
+  }
+
+  public sendControl(control: Record<string, unknown>): boolean {
+    if (!this.handshakeComplete || this.connectionState !== 'OPEN') return false;
+    return this.transport.sendPayload(JSON.stringify(control));
   }
 
   public muteSpeaker(): void {
@@ -325,6 +361,9 @@ export class AudioSessionController {
           direction?: 'source' | 'translated';
           text?: string;
           final?: boolean;
+          participantId?: string;
+          nextParticipantId?: string | null;
+          activeParticipantId?: string | null;
         };
         if (parsed.type === 'error') {
           const messageText = parsed.message?.trim() || 'The audio session was rejected by the server.';
@@ -335,6 +374,32 @@ export class AudioSessionController {
         if (!this.handshakeComplete && parsed.type === 'audio_session_ready') {
           this.handshakeComplete = true;
           this.publishDiagnostics();
+          return;
+        }
+        if (parsed.type === 'speaker_turn_state'
+          && (parsed.activeParticipantId === null || typeof parsed.activeParticipantId === 'string')) {
+          this.onTurnChange?.({
+            type: 'speaker_turn_state',
+            activeParticipantId: parsed.activeParticipantId ?? null,
+            nextParticipantId: parsed.nextParticipantId ?? null,
+          });
+          return;
+        }
+        if ((parsed.type === 'speaker_turn_started' || parsed.type === 'speaker_turn_ended')
+          && typeof parsed.participantId === 'string') {
+          this.onTurnChange?.({
+            type: parsed.type,
+            participantId: parsed.participantId,
+            nextParticipantId: parsed.nextParticipantId ?? null,
+          });
+          return;
+        }
+        if (parsed.type === 'speaker_turn_denied') {
+          this.onTurnChange?.({
+            type: 'speaker_turn_denied',
+            code: parsed.code ?? 'TURN_DENIED',
+            message: parsed.message ?? 'Another participant is currently speaking.',
+          });
           return;
         }
         if (this.handshakeComplete && parsed.type === 'transcript' && parsed.direction && parsed.text) {
