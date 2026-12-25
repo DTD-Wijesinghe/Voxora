@@ -362,8 +362,8 @@ export function ConversationPage({
                     <option value="single">Single language</option>
                   </select>
                 </label>
-                <LanguageSelector value={speakingLanguage} onChange={(value) => void handleSpeakingLanguageChange(value)} label={inputMode === 'mix' ? 'Most-spoken language (optional hint)' : 'Speaking language'} />
-                {inputMode === 'mix' && <span className="field__help">Other languages remain accepted and are detected automatically.</span>}
+                {inputMode === 'mix' && <><LanguageSelector value={speakingLanguage} onChange={(value) => void handleSpeakingLanguageChange(value)} label="Most-spoken language (optional hint)" /><span className="field__help">Other languages remain accepted and are detected automatically.</span></>}
+                {inputMode === 'single' && <LanguageSelector value={speakingLanguage} onChange={(value) => void handleSpeakingLanguageChange(value)} label="Speaking language" />}
               </div>}
               <div className="side-panel__section">
                 <div className="section-heading"><h2>Your listening language</h2></div>
